@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -121,6 +122,7 @@ type Config struct {
 	TokenKeyFile     string    `json:"token_key_file"`
 	ProfilesFile     string    `json:"profiles_file"`
 	EnablePprof      bool      `json:"enable_pprof"`
+	TrustedProxies   []string  `json:"trusted_proxies"`
 	Limits           Limits    `json:"limits"`
 	Timeouts         Timeouts  `json:"timeouts"`
 	Profiles         []Profile `json:"-"`
@@ -291,14 +293,17 @@ func (c Config) validate() error {
 	if err := ValidateBasePath(c.BasePath); err != nil {
 		return fmt.Errorf("base_path: %w", err)
 	}
-	if err := validateLoopbackAddress(c.Listen); err != nil {
+	if err := ValidateListenAddress(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if err := validateLoopbackAddress(c.AdminListen); err != nil {
 		return fmt.Errorf("admin_listen: %w", err)
 	}
-	if c.Listen == c.AdminListen {
+	if listenersOverlap(c.Listen, c.AdminListen) {
 		return errors.New("listen and admin_listen must differ")
+	}
+	if _, err := ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("trusted_proxies: %w", err)
 	}
 	if (c.PublicDir == "") == (c.PublicUpstream == "") {
 		return errors.New("exactly one of public_dir or public_upstream is required")
@@ -495,6 +500,71 @@ func validateLoopbackAddress(address string) error {
 		return errors.New("invalid port")
 	}
 	return nil
+}
+
+// ValidateListenAddress accepts the public relay listener: an empty host (every
+// interface) or a numeric IPv4/IPv6 address, plus a port. Unlike the admin
+// listener it is not restricted to loopback, so the relay can sit behind a
+// front end on another interface or host. See trusted_proxies for how the
+// client address is then derived.
+func ValidateListenAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if host != "" && net.ParseIP(host) == nil {
+		return errors.New("must use a numeric IP address or an empty host")
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 1 || value > 65535 {
+		return errors.New("invalid port")
+	}
+	return nil
+}
+
+// listenersOverlap reports whether two listen addresses would collide: the
+// same port on the same address, or the same port where either side binds
+// every interface.
+func listenersOverlap(first, second string) bool {
+	firstHost, firstPort, err := net.SplitHostPort(first)
+	if err != nil {
+		return first == second
+	}
+	secondHost, secondPort, err := net.SplitHostPort(second)
+	if err != nil {
+		return first == second
+	}
+	if firstPort != secondPort {
+		return false
+	}
+	unspecified := func(host string) bool {
+		ip := net.ParseIP(host)
+		return host == "" || (ip != nil && ip.IsUnspecified())
+	}
+	if unspecified(firstHost) || unspecified(secondHost) {
+		return true
+	}
+	return net.ParseIP(firstHost).Equal(net.ParseIP(secondHost))
+}
+
+// ParseTrustedProxies parses trusted_proxies entries, each a numeric IP or a
+// CIDR prefix. Loopback peers are always trusted and need no entry. Only a
+// trusted peer's X-Forwarded-For is honored; any other peer is the client.
+func ParseTrustedProxies(values []string) ([]netip.Prefix, error) {
+	result := make([]netip.Prefix, 0, len(values))
+	for _, value := range values {
+		if prefix, err := netip.ParsePrefix(value); err == nil {
+			result = append(result, prefix.Masked())
+			continue
+		}
+		address, err := netip.ParseAddr(value)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP address or CIDR prefix", value)
+		}
+		address = address.Unmap()
+		result = append(result, netip.PrefixFrom(address, address.BitLen()))
+	}
+	return result, nil
 }
 
 func validatePublicUpstream(raw string) error {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/http/pprof"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -46,6 +47,7 @@ type Server struct {
 	site             *staticSite
 	publicUpstream   http.Handler
 	publicTransport  *http.Transport
+	trustedProxies   []netip.Prefix
 	bodyReadDeadline time.Duration
 }
 
@@ -56,6 +58,10 @@ func New(value config.Config) (*Server, error) {
 	}
 	if err := session.ValidateBudget(value); err != nil {
 		return nil, err
+	}
+	trustedProxies, err := config.ParseTrustedProxies(value.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("trusted_proxies: %w", err)
 	}
 	var site *staticSite
 	var publicUpstream http.Handler
@@ -82,10 +88,17 @@ func New(value config.Config) (*Server, error) {
 				request.Out.Host = request.In.Host
 				request.Out.URL.RawQuery = request.In.URL.RawQuery
 				request.Out.Trailer = request.In.Trailer
-				for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-					if values, ok := request.In.Header[name]; ok {
-						request.Out.Header[name] = append([]string(nil), values...)
+				// Forwarding headers are passed through only from a trusted
+				// proxy. A direct client gets its own address instead, so it
+				// cannot present a spoofed origin to the site application.
+				if peerIsTrusted(request.In, trustedProxies) {
+					for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+						if values, ok := request.In.Header[name]; ok {
+							request.Out.Header[name] = append([]string(nil), values...)
+						}
 					}
+				} else if peer, ok := requestPeer(request.In); ok {
+					request.Out.Header.Set("X-Forwarded-For", peer.String())
 				}
 			},
 		}
@@ -101,6 +114,7 @@ func New(value config.Config) (*Server, error) {
 		site:             site,
 		publicUpstream:   publicUpstream,
 		publicTransport:  publicTransport,
+		trustedProxies:   trustedProxies,
 		bodyReadDeadline: bodyReadDeadline,
 	}, nil
 }
@@ -613,14 +627,41 @@ func (s *Server) writeWebSocket(
 	}
 }
 
-func (s *Server) clientIP(r *http.Request) (string, error) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func requestPeer(r *http.Request) (netip.Addr, bool) {
+	address, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
-		return "", err
+		return netip.Addr{}, false
 	}
-	peer := net.ParseIP(host)
-	if peer == nil || !peer.IsLoopback() {
-		return "", errors.New("request did not arrive through loopback proxy")
+	return address.Addr().Unmap(), true
+}
+
+func peerIsTrusted(r *http.Request, trusted []netip.Prefix) bool {
+	peer, ok := requestPeer(r)
+	if !ok {
+		return false
+	}
+	if peer.IsLoopback() {
+		return true
+	}
+	for _, prefix := range trusted {
+		if prefix.Contains(peer) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP is the address used for per-IP accounting. A loopback peer or one
+// listed in trusted_proxies is a front end, whose single X-Forwarded-For value
+// names the client. Any other peer connected directly and is the client
+// itself; its forwarding headers are ignored.
+func (s *Server) clientIP(r *http.Request) (string, error) {
+	peer, ok := requestPeer(r)
+	if !ok {
+		return "", errors.New("unparsable peer address")
+	}
+	if !peerIsTrusted(r, s.trustedProxies) {
+		return peer.String(), nil
 	}
 	forwarded := r.Header.Get("X-Forwarded-For")
 	if forwarded == "" {
