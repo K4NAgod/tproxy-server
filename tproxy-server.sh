@@ -17,8 +17,10 @@ set -euo pipefail
 #   Debian 11+ / Ubuntu 20.04+                     apt  + systemd
 #   CentOS Stream / RHEL / Rocky / Alma 8+ (7)      dnf/yum + systemd
 #   Alpine 3.16+                                    apk  + OpenRC
-# The official MTProxy backend is compiled from source and needs x86_64 + glibc, so
-# on Alpine (musl) and on arm64 the relay is pointed at an MTProxy you already run.
+# The MTProxy backend ships prebuilt in the same release archive: a static (musl)
+# linux-amd64 / linux-arm64 build of teleproxy, the maintained successor of the
+# official TelegramMessenger/MTProxy with the same command line, so it runs on
+# every system above. An MTProxy you already run can be used instead.
 #
 # TLS is NOT terminated here: your own front end (nginx / haproxy / Xray fallback ...)
 # terminates TLS for the hostname and reverse-proxies every path to the relay. The
@@ -110,13 +112,13 @@ usage() {
   TP_LISTEN_PORT=8080                 relay 监听端口（< 1024 会自动授予 CAP_NET_BIND_SERVICE）
   TP_TRUSTED_PROXIES=10.0.0.2,10.1.0.0/16  可信前置（只信任它们的 X-Forwarded-For；none=仅本机）
   TP_ADMIN_PORT=8081                  管理接口端口（固定监听 127.0.0.1）
-  TP_BACKEND=official|127.0.0.1:2398  MTProxy 后端：编译官方版（仅 x86_64 + glibc）或使用已有后端
-
-支持系统: Debian / Ubuntu (apt+systemd)，CentOS / RHEL / Rocky / Alma (dnf|yum+systemd)，
-          Alpine (apk+OpenRC；只能使用已有 MTProxy 后端)
+  TP_BACKEND=official|127.0.0.1:2398  MTProxy 后端：安装 Release 自带的预编译版，或使用已有后端
   TP_MTPROXY_WORKERS=1 TP_MTPROXY_MAX_CONNECTIONS=4096
   TP_ASSUME_YES=1                     跳过最终确认
   TP_MENU_CHOICE=1..5                 跳过菜单
+
+支持系统: Debian / Ubuntu (apt+systemd)，CentOS / RHEL / Rocky / Alma (dnf|yum+systemd)，
+          Alpine (apk+OpenRC)；架构 amd64 / arm64
 EOF
 }
 
@@ -305,9 +307,6 @@ log_hint() {
   fi
 }
 
-# Official MTProxy needs glibc and x86_64 (it does not compile against musl).
-can_build_official() { [[ "${ARCH}" == "amd64" && "${PM}" != "apk" ]]; }
-
 curl_https() {
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"
 }
@@ -494,24 +493,18 @@ select_mode() {
 collect_backend() {
   local answer="" pick="${TP_BACKEND}"
   if [[ -z "${pick}" ]]; then
-    if ! can_build_official; then
-      warn "官方 MTProxy 只能在 x86_64 + glibc 上编译；当前 ${OS_NAME} (${ARCH}) 需要使用你已有的 MTProxy 后端。"
-      pick=external
-    else
-      local default=1
-      [[ "${S_BACKEND_KIND:-official}" == "external" ]] && default=2
-      cat >/dev/tty <<'EOF'
+    local default=1
+    [[ "${S_BACKEND_KIND:-official}" == "external" ]] && default=2
+    cat >/dev/tty <<'EOF'
 
 MTProxy 后端（relay 把每条流转发到这里）:
-  1) 编译安装官方 MTProxy（127.0.0.1:2398，含每日配置刷新与本机防火墙规则）
+  1) 安装预编译 MTProxy（随 Release 发布，127.0.0.1:2398，含每日配置刷新）
   2) 使用本机已运行的 MTProxy 后端（回环地址，密钥必须与该后端一致）
 EOF
-      ask answer "请输入 [1-2]" "${default}"
-      case "${answer}" in 1) pick=official ;; 2) pick=external ;; *) die "无效选择: ${answer}" ;; esac
-    fi
+    ask answer "请输入 [1-2]" "${default}"
+    case "${answer}" in 1) pick=official ;; 2) pick=external ;; *) die "无效选择: ${answer}" ;; esac
   fi
   if [[ "${pick}" == "official" ]]; then
-    can_build_official || die "官方 MTProxy 只支持 x86_64 + glibc，请改用已有后端（TP_BACKEND=127.0.0.1:<端口>）。"
     BACKEND_KIND_V=official
     BACKEND_V="${OFFICIAL_BACKEND}"
     return 0
@@ -700,6 +693,13 @@ EOF
       die "端口 ${p} 已被其他程序占用: $(ss -Hltnp "sport = :${p}" 2>/dev/null | head -n1)"
     fi
   done
+  if [[ "${BACKEND_KIND_V}" == "official" ]] && ! svc_active mtproxy.service; then
+    for p in 2398 8888; do
+      if port_in_use "${p}"; then
+        die "预编译 MTProxy 需要端口 ${p}，但它已被占用: $(ss -Hltnp "sport = :${p}" 2>/dev/null | head -n1)；已有 MTProxy 请选择“使用已有后端”。"
+      fi
+    done
+  fi
 
   # MTProxy workers (official backend only)
   WORKERS_V="${TP_MTPROXY_WORKERS:-1}"
@@ -713,7 +713,7 @@ EOF
 
 print_summary() {
   local backend_desc="${BACKEND_V}（已有后端）"
-  [[ "${BACKEND_KIND_V}" == "official" ]] && backend_desc="${BACKEND_V}（编译官方 MTProxy，workers=${WORKERS_V}）"
+  [[ "${BACKEND_KIND_V}" == "official" ]] && backend_desc="${BACKEND_V}（预编译 MTProxy，workers=${WORKERS_V}）"
   cat >&2 <<EOF
 
 ==================== 安装确认 ====================
@@ -757,41 +757,30 @@ detect_nat_args() {
   fi
 }
 
-# Same steps as deploy/install-mtproxy.sh (whose pinned commit and checksum are
-# reused), with build dependencies for apt and dnf/yum systems.
-build_official_mtproxy() {
-  local script="${PKG_DIR}/deploy/install-mtproxy.sh" commit checksum src=/opt/MTProxy tmp
-  commit="$(sed -n 's/^mtproxy_commit=//p' "${script}")"
-  checksum="$(sed -n 's/^mtproxy_checksum=//p' "${script}")"
-  [[ "${commit}" =~ ^[0-9a-f]{40}$ && "${checksum}" =~ ^[0-9a-f]{64}$ ]] || die "无法从 Release 包读取 MTProxy 版本信息。"
-  case "${PM}" in
-    apt)     pm_install build-essential libssl-dev zlib1g-dev util-linux ;;
-    dnf|yum) pm_install gcc make openssl-devel zlib-devel util-linux ;;
-  esac
-  create_system_user mtproxy
-  if [[ ! -x "${src}/objs/bin/mtproto-proxy" || ! -f "${src}/.tproxy-commit" ]] ||
-     ! grep -Fxq "${commit}" "${src}/.tproxy-commit"; then
-    log "编译官方 MTProxy ${commit:0:12}（校验 sha256，需要几分钟）..."
-    tmp="$(mktemp -d /tmp/mtproxy-build.XXXXXX)"
-    chmod 0711 "${tmp}"
-    curl_https --output "${tmp}/MTProxy.tar.gz" "https://github.com/TelegramMessenger/MTProxy/archive/${commit}.tar.gz"
-    [[ "$(sha256sum "${tmp}/MTProxy.tar.gz" | awk '{print $1}')" == "${checksum}" ]] || die "MTProxy 源码校验失败。"
-    install -d -o mtproxy -g mtproxy -m 0755 "${tmp}/MTProxy"
-    tar -C "${tmp}/MTProxy" --strip-components=1 -xzf "${tmp}/MTProxy.tar.gz"
-    chown -R mtproxy:mtproxy "${tmp}/MTProxy"
-    runuser -u mtproxy -- make -C "${tmp}/MTProxy" -j"$(nproc)" >"${tmp}/build.log" 2>&1 \
-      || { tail -n 20 "${tmp}/build.log" >&2; die "MTProxy 编译失败。"; }
-    [[ -x "${tmp}/MTProxy/objs/bin/mtproto-proxy" ]] || die "MTProxy 编译产物缺失。"
-    printf '%s\n' "${commit}" > "${tmp}/MTProxy/.tproxy-commit"
-    chown -R root:root "${tmp}/MTProxy"
-    if [[ -e "${src}" ]]; then mv "${src}" "${src}.before-tproxy.$(date +%Y%m%d%H%M%S)"; fi
-    mv "${tmp}/MTProxy" "${src}"
-    rm -rf "${tmp}"
-  fi
-  # Built under umask 077; the unit runs it as mtproxy with ProtectSystem=strict.
-  find "${src}" -type d -exec chmod 0755 {} +
-  chmod 0755 "${src}/objs/bin/mtproto-proxy"
+MTPROXY_DIR=/opt/MTProxy
+MTPROXY_BIN="${MTPROXY_DIR}/objs/bin/mtproto-proxy"
 
+# Install the prebuilt backend from the release archive. It keeps the path of the
+# official build so deploy/mtproxy.service is used unchanged.
+install_mtproxy_binary() {
+  local pkg="${PKG_DIR}/mtproxy"
+  [[ -x "${pkg}/mtproto-proxy" ]] ||
+    die "Release ${PKG_VERSION} 不含预编译 MTProxy（需要 v0.2.0 或更新版本），请换用 TP_VERSION=latest。"
+  create_system_user mtproxy
+  if [[ -f "${MTPROXY_DIR}/.tproxy-commit" ]]; then
+    # Source tree compiled by an earlier version of this script.
+    rm -rf "${MTPROXY_DIR}"
+  elif [[ -e "${MTPROXY_DIR}" && ! -f "${MTPROXY_DIR}/SOURCE" ]]; then
+    mv "${MTPROXY_DIR}" "${MTPROXY_DIR}.before-tproxy.$(date +%Y%m%d%H%M%S)"
+  fi
+  install -d -o root -g root -m 0755 "${MTPROXY_DIR}" "${MTPROXY_DIR}/objs" "${MTPROXY_DIR}/objs/bin"
+  install -o root -g root -m 0644 "${pkg}/SOURCE" "${pkg}/GPLv2" "${pkg}/LGPLv2" "${MTPROXY_DIR}/"
+  install -o root -g root -m 0755 "${pkg}/mtproto-proxy" "${MTPROXY_BIN}.next"
+  mv -f "${MTPROXY_BIN}.next" "${MTPROXY_BIN}"
+  log "MTProxy: $(head -n1 "${MTPROXY_DIR}/SOURCE")"
+}
+
+fetch_mtproxy_config() {
   install -d -o root -g mtproxy -m 0750 /etc/mtproxy
   local secret_tmp config_tmp
   secret_tmp="$(mktemp /etc/mtproxy/proxy-secret.XXXXXX)"
@@ -808,7 +797,8 @@ build_official_mtproxy() {
 }
 
 install_official_mtproxy() {
-  build_official_mtproxy
+  install_mtproxy_binary
+  fetch_mtproxy_config
   local backend_secret="${SECRET_V}"
   if [[ "${backend_secret}" == dd* && ${#backend_secret} -eq 34 ]]; then backend_secret="${backend_secret:2}"; fi
   detect_nat_args
@@ -821,11 +811,55 @@ EOF
   chown root:mtproxy /etc/mtproxy/mtproxy.env
   chmod 0640 /etc/mtproxy/mtproxy.env
   local d="${PKG_DIR}/deploy"
-  install -d -m 0755 "${SYSTEMD_DIR}"
-  install -m 0644 "${d}/mtproxy.service"                "${SYSTEMD_DIR}/mtproxy.service"
-  install -m 0644 "${d}/refresh-mtproxy-config.service" "${SYSTEMD_DIR}/refresh-mtproxy-config.service"
-  install -m 0644 "${d}/refresh-mtproxy-config.timer"   "${SYSTEMD_DIR}/refresh-mtproxy-config.timer"
-  install -m 0755 "${d}/refresh-mtproxy-config.sh"      /usr/local/sbin/refresh-mtproxy-config
+  if [[ "${INIT}" == "systemd" ]]; then
+    install -d -m 0755 "${SYSTEMD_DIR}"
+    install -m 0644 "${d}/mtproxy.service"                "${SYSTEMD_DIR}/mtproxy.service"
+    install -m 0644 "${d}/refresh-mtproxy-config.service" "${SYSTEMD_DIR}/refresh-mtproxy-config.service"
+    install -m 0644 "${d}/refresh-mtproxy-config.timer"   "${SYSTEMD_DIR}/refresh-mtproxy-config.timer"
+    install -m 0755 "${d}/refresh-mtproxy-config.sh"      /usr/local/sbin/refresh-mtproxy-config
+  else
+    install -d -m 0755 /usr/local/sbin
+    sed 's/^systemctl try-restart mtproxy.service$/rc-service -s mtproxy restart >\/dev\/null/' \
+      "${d}/refresh-mtproxy-config.sh" > /usr/local/sbin/refresh-mtproxy-config
+    grep -q '^rc-service -s mtproxy restart' /usr/local/sbin/refresh-mtproxy-config \
+      || die "无法生成 OpenRC 版配置刷新脚本。"
+    chmod 0755 /usr/local/sbin/refresh-mtproxy-config
+    write_openrc_mtproxy
+  fi
+}
+
+# OpenRC equivalent of mtproxy.service + refresh-mtproxy-config.timer. There is no
+# nftables guard here, so both listeners are bound to loopback with --address.
+write_openrc_mtproxy() {
+  cat > /etc/init.d/mtproxy <<'EOF'
+#!/sbin/openrc-run
+# Managed by tproxy-server.sh
+description="Telegram MTProxy backend for tproxy-server"
+_env() { sed -n "s/^$1=//p" /etc/mtproxy/mtproxy.env 2>/dev/null | tail -n 1; }
+command=/opt/MTProxy/objs/bin/mtproto-proxy
+command_args="-u mtproxy -p 8888 -H 2398 -S $(_env MTPROXY_SECRET) $(_env MTPROXY_NAT_ARGS) --address 127.0.0.1 --aes-pwd /etc/mtproxy/proxy-secret /etc/mtproxy/proxy-multi.conf -M $(_env MTPROXY_WORKERS) -C $(_env MTPROXY_MAX_CONNECTIONS)"
+command_user="mtproxy:mtproxy"
+directory=/opt/MTProxy
+supervisor=supervise-daemon
+respawn_delay=3
+respawn_max=0
+output_log=/var/log/mtproxy.log
+error_log=/var/log/mtproxy.log
+rc_ulimit="-n 65536"
+
+depend() {
+	after net
+}
+
+start_pre() {
+	checkpath -f -m 0640 -o mtproxy:mtproxy /var/log/mtproxy.log
+}
+EOF
+  chmod 0755 /etc/init.d/mtproxy
+  # Daily routing refresh, like refresh-mtproxy-config.timer (run by crond).
+  install -d -m 0755 /etc/periodic/daily
+  printf '#!/bin/sh\nexec /usr/local/sbin/refresh-mtproxy-config\n' > /etc/periodic/daily/refresh-mtproxy-config
+  chmod 0755 /etc/periodic/daily/refresh-mtproxy-config
 }
 
 install_site() {
@@ -891,8 +925,7 @@ install_relay_units() {
 }
 
 # OpenRC equivalent of tproxy-server.service. No firewall service is installed:
-# it only guards the official MTProxy ports, and official MTProxy (glibc only)
-# never runs on an OpenRC (Alpine) host.
+# it only guards the MTProxy ports, which OpenRC binds to loopback instead.
 write_openrc_services() {
   local caps=""
   (( LISTEN_PORT_V < 1024 )) && caps='capabilities="^cap_net_bind_service"'
@@ -913,7 +946,7 @@ umask=077
 ${caps}
 
 depend() {
-	after net firewall
+	after net firewall mtproxy
 }
 
 start_pre() {
@@ -963,10 +996,14 @@ retire_upstream_caddy() {
 
 retire_official_mtproxy() {
   # Switching to an external backend: stop the official one this script installed.
-  [[ -f "${SYSTEMD_DIR}/mtproxy.service" ]] || return 0
-  svc_disable_stop refresh-mtproxy-config.timer
+  [[ -f "${SYSTEMD_DIR}/mtproxy.service" || -f /etc/init.d/mtproxy ]] || return 0
+  if [[ "${INIT}" == "systemd" ]]; then
+    svc_disable_stop refresh-mtproxy-config.timer
+  else
+    rm -f /etc/periodic/daily/refresh-mtproxy-config
+  fi
   svc_disable_stop mtproxy.service
-  log "已停用之前安装的官方 MTProxy（文件保留在 /opt/MTProxy 与 /etc/mtproxy）。"
+  log "已停用之前安装的 MTProxy（文件保留在 /opt/MTProxy 与 /etc/mtproxy）。"
 }
 
 write_nginx_example() {
@@ -1075,7 +1112,17 @@ do_install() {
   if [[ "${BACKEND_KIND_V}" == "official" ]]; then
     svc_enable_start mtproxy.service
     svc_restart mtproxy.service
-    svc_enable_start refresh-mtproxy-config.timer
+    if [[ "${INIT}" == "systemd" ]]; then
+      svc_enable_start refresh-mtproxy-config.timer
+    else
+      # The daily refresh needs crond; minimal Alpine images lack its service script.
+      if [[ ! -x /etc/init.d/crond && "${PM}" == "apk" ]]; then pm_install busybox-openrc || true; fi
+      if [[ -x /etc/init.d/crond ]]; then
+        svc_enable_start crond
+      else
+        warn "未找到 crond，MTProxy 路由配置不会每日自动刷新（/usr/local/sbin/refresh-mtproxy-config）。"
+      fi
+    fi
   fi
   svc_enable_start tproxy-server.service
   svc_restart tproxy-server.service
@@ -1135,8 +1182,37 @@ do_update() {
     fi
     exit 1
   fi
+  if [[ "${S_BACKEND_KIND}" == "official" ]]; then
+    update_mtproxy_binary "${was_ready}" "${ready}"
+  fi
   save_state_from_loaded "VERSION_V=${PKG_VERSION}"
   log "已更新到 ${PKG_VERSION}（旧二进制保留为 ${BIN}.previous）。现有载体会话已失效，客户端会自动重连。"
+}
+
+# Swap in the release's MTProxy build; put the old binary back if the relay
+# stops being ready.
+update_mtproxy_binary() {
+  local was_ready="$1" ready="$2" pkg="${PKG_DIR}/mtproxy/mtproto-proxy" previous="${WORK_DIR}/mtproto-proxy.previous"
+  if [[ ! -x "${pkg}" ]]; then
+    warn "${PKG_VERSION} 不含预编译 MTProxy，后端保持不变。"
+    return 0
+  fi
+  if [[ -x "${MTPROXY_BIN}" ]] && cmp -s "${pkg}" "${MTPROXY_BIN}"; then
+    return 0
+  fi
+  [[ ! -x "${MTPROXY_BIN}" ]] || cp -p "${MTPROXY_BIN}" "${previous}"
+  install_mtproxy_binary
+  log "重启 MTProxy ..."
+  if svc_restart mtproxy.service && { [[ -z "${was_ready}" ]] || wait_for "${ready}"; }; then
+    return 0
+  fi
+  if [[ -f "${previous}" ]]; then
+    err "新 MTProxy 未就绪，恢复旧版本 ..."
+    install -o root -g root -m 0755 "${previous}" "${MTPROXY_BIN}.next"
+    mv -f "${MTPROXY_BIN}.next" "${MTPROXY_BIN}"
+    svc_restart mtproxy.service || true
+  fi
+  warn "MTProxy 后端未就绪，排查: $(log_hint mtproxy)"
 }
 
 do_change_mode() {
@@ -1220,9 +1296,13 @@ show_info() {
   [[ "${INIT}" == "openrc" ]] && units="tproxy-server"
   if [[ "${S_BACKEND_KIND}" == "official" ]]; then
     units="tproxy-firewall mtproxy tproxy-server refresh-mtproxy-config.timer"
+    [[ "${INIT}" == "openrc" ]] && units="mtproxy tproxy-server"
   fi
   local status_cmd="systemctl --no-pager status ${units}"
-  [[ "${INIT}" == "openrc" ]] && status_cmd="rc-service tproxy-server status; tail -n 50 /var/log/tproxy-server.log"
+  if [[ "${INIT}" == "openrc" ]]; then
+    status_cmd="rc-status; tail -n 50 /var/log/tproxy-server.log"
+    [[ "${S_BACKEND_KIND}" != "official" ]] || status_cmd+="; tail -n 50 /var/log/mtproxy.log"
+  fi
   echo >&2
   echo "==================== 服务状态 ====================" >&2
   printf '  %-30s %s\n' "system" "${OS_NAME} (${INIT})" >&2
@@ -1262,7 +1342,7 @@ show_info() {
   curl --fail https://${S_HOSTNAME}/         # 前置配置好之后
 EOF
   if [[ "${S_BACKEND_KIND}" == "official" ]]; then
-    echo "  journalctl -u mtproxy --since -5min | grep -c 'Disconnected from RPC Middle-End'   # 应为 0"
+    echo "  curl -s http://127.0.0.1:8888/stats | grep total_ready_targets   # 应大于 0"
   fi
   mode_hint "${mode}"
   listen_hint "${S_LISTEN_HOST}" "${S_LISTEN_PORT}" "${S_TRUSTED_PROXIES}"
@@ -1273,7 +1353,7 @@ do_uninstall() {
   local answer="" official=1
   if load_state && [[ "${S_BACKEND_KIND}" == "external" ]]; then official=0; fi
   if (( official )); then
-    warn "将删除: tproxy-server / 官方 MTProxy / 防火墙表 / 刷新定时器 的服务与程序，${ETC_DIR}（含 token.key），/etc/mtproxy，/opt/MTProxy。"
+    warn "将删除: tproxy-server / MTProxy / 防火墙表 / 刷新定时器 的服务与程序，${ETC_DIR}（含 token.key），/etc/mtproxy，/opt/MTProxy。"
   else
     warn "将删除: tproxy-server 的服务与程序，${ETC_DIR}（含 token.key）。你自己的 MTProxy 后端不受影响。"
   fi
@@ -1282,16 +1362,19 @@ do_uninstall() {
   [[ "${answer}" == "UNINSTALL" ]] || die "已取消。"
 
   local u units="tproxy-server.service tproxy-firewall.service"
-  [[ "${INIT}" == "openrc" ]] && units="tproxy-server.service"
   if (( official )); then
     units="refresh-mtproxy-config.timer refresh-mtproxy-config.service tproxy-server.service mtproxy.service tproxy-firewall.service"
+  fi
+  if [[ "${INIT}" == "openrc" ]]; then
+    units="tproxy-server.service"
+    (( ! official )) || units+=" mtproxy.service"
   fi
   for u in ${units}; do
     svc_disable_stop "${u}"
     rm -f "${SYSTEMD_DIR}/${u}" "/etc/init.d/${u%.service}"
   done
   rm -rf "${SYSTEMD_DIR}/tproxy-server.service.d"
-  rm -f /var/log/tproxy-server.log
+  rm -f /var/log/tproxy-server.log /var/log/mtproxy.log /etc/periodic/daily/refresh-mtproxy-config
   svc_reload
   if have_cmd nft; then nft delete table inet tproxy_backend >/dev/null 2>&1 || true; fi
   rm -f "${BIN}" "${BIN}.previous"

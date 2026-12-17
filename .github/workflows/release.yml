@@ -12,8 +12,95 @@ on:
 permissions:
   contents: write
 
+env:
+  # MTProxy backend: teleproxy, the maintained successor of the official
+  # TelegramMessenger/MTProxy (via GetPageSpeed/MTProxy). Same command line as
+  # the official binary, ported to arm64 and musl, so it links fully static and
+  # runs on any distribution. Pinned to a reviewed commit.
+  MTPROXY_REPO: teleproxy/teleproxy
+  MTPROXY_TAG: v4.16.1
+  MTPROXY_COMMIT: 9d70b228161585d008c88de630470a75a4d5828b
+
 jobs:
+  mtproxy:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MTPROXY_REPO }}
+          ref: ${{ env.MTPROXY_COMMIT }}
+          path: mtproxy-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify pinned source
+        run: test "$(git -C mtproxy-src rev-parse HEAD)" = "${MTPROXY_COMMIT}"
+
+      - name: Build static binary (Alpine / musl)
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/mtproxy-src:/src" -w /src alpine:3.21 sh -euc "
+            apk add --no-cache -q build-base openssl-dev openssl-libs-static zlib-dev zlib-static linux-headers git
+            git config --global --add safe.directory /src
+            make clean >/dev/null
+            make -j\$(nproc) EXTRA_VERSION=${MTPROXY_TAG#v} EXTRA_LDFLAGS=-static
+          "
+          file mtproxy-src/objs/bin/teleproxy | tee /dev/stderr | grep -q 'statically linked'
+
+      - name: Smoke test against Telegram
+        run: |
+          set -euo pipefail
+          bin="$PWD/mtproxy-src/objs/bin/teleproxy"
+          work="$(mktemp -d)"
+          curl -fsS --retry 3 https://core.telegram.org/getProxySecret -o "${work}/proxy-secret"
+          curl -fsS --retry 3 https://core.telegram.org/getProxyConfig -o "${work}/proxy-multi.conf"
+          local_ip="$(ip -4 route get 149.154.175.50 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          public_ip="$(curl -fsS4 --retry 3 https://api.ipify.org)"
+          nat=""
+          [ "${local_ip}" = "${public_ip}" ] || nat="--nat-info ${local_ip}:${public_ip}"
+          secret="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          # Same arguments as deploy/mtproxy.service, plus the loopback bind the
+          # OpenRC service uses.
+          sudo "${bin}" -u "$(id -un)" -p 8888 -H 2398 -S "${secret}" ${nat} --address 127.0.0.1 \
+            --aes-pwd "${work}/proxy-secret" "${work}/proxy-multi.conf" -M 1 -C 4096 \
+            > "${work}/mtproxy.log" 2>&1 &
+          pid=$!
+          ready=0
+          for _ in $(seq 1 45); do
+            sleep 2
+            stats="$(curl -fsS http://127.0.0.1:8888/stats 2>/dev/null || true)"
+            if printf '%s\n' "${stats}" | grep -Eq '^total_ready_targets[[:space:]]+[1-9]'; then ready=1; break; fi
+          done
+          ss -Hltn | grep -E ':(2398|8888)[[:space:]]' | tee "${work}/listen.txt"
+          sudo kill "${pid}" || true
+          if [ "${ready}" != 1 ]; then
+            tail -n 60 "${work}/mtproxy.log"
+            printf '%s\n' "${stats:-<no stats>}" | head -n 40
+            echo "MTProxy never reached a Telegram middle-end"; exit 1
+          fi
+          printf '%s\n' "${stats}" | grep -E '^(total_ready_targets|version)'
+          # --address must keep both listeners off the public interfaces.
+          grep -q '127.0.0.1:2398' "${work}/listen.txt"
+          if grep -v '127.0.0.1:' "${work}/listen.txt"; then echo "MTProxy listens beyond loopback"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mtproxy-linux-${{ matrix.arch }}
+          path: |
+            mtproxy-src/objs/bin/teleproxy
+            mtproxy-src/GPLv2
+            mtproxy-src/LGPLv2
+          if-no-files-found: error
+
   release:
+    needs: mtproxy
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -30,6 +117,10 @@ jobs:
       - name: Test
         run: go test ./...
 
+      - uses: actions/download-artifact@v4
+        with:
+          path: mtproxy-artifacts
+
       - name: Build and package
         run: |
           set -euo pipefail
@@ -37,7 +128,7 @@ jobs:
           for arch in amd64 arm64; do
             name="tproxy-server-linux-${arch}"
             stage="build/${name}"
-            mkdir -p "${stage}/deploy"
+            mkdir -p "${stage}/deploy" "${stage}/mtproxy"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
               go build -trimpath -buildvcs=false -ldflags='-s -w' -o "${stage}/tproxy-server" ./cmd/tproxy-server
             cp deploy/ensure-token-key.sh deploy/install-mtproxy.sh deploy/firewall.nft \
@@ -45,7 +136,15 @@ jobs:
                deploy/refresh-mtproxy-config.service deploy/refresh-mtproxy-config.timer \
                deploy/refresh-mtproxy-config.sh "${stage}/deploy/"
             cp README.md config.example.json profiles.example.json "${stage}/"
-            chmod 0755 "${stage}/tproxy-server" "${stage}/deploy/"*.sh
+            src="mtproxy-artifacts/mtproxy-linux-${arch}"
+            cp "${src}/objs/bin/teleproxy" "${stage}/mtproxy/mtproto-proxy"
+            cp "${src}/GPLv2" "${src}/LGPLv2" "${stage}/mtproxy/"
+            cat > "${stage}/mtproxy/SOURCE" <<EOF
+          mtproto-proxy: static linux-${arch} build of ${MTPROXY_REPO} ${MTPROXY_TAG}
+          Source code: https://github.com/${MTPROXY_REPO}/tree/${MTPROXY_COMMIT}
+          License: GPLv2 (with LGPLv2 library parts), see GPLv2 and LGPLv2.
+          EOF
+            chmod 0755 "${stage}/tproxy-server" "${stage}/mtproxy/mtproto-proxy" "${stage}/deploy/"*.sh
             tar --owner=0 --group=0 --numeric-owner --sort=name --mtime='@0' \
               -C build -czf "dist/${name}.tar.gz" "${name}"
           done
