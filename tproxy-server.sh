@@ -1361,7 +1361,7 @@ show_info() {
   curl --fail https://${S_HOSTNAME}/         # 前置配置好之后
 EOF
   if [[ "${S_BACKEND_KIND}" == "official" ]]; then
-    echo "  curl -s http://127.0.0.1:8888/stats | grep total_ready_targets   # 应大于 0"
+    echo "  curl -s http://127.0.0.1:8888/stats | grep -w ready_targets   # 应大于 0"
   fi
   mode_hint "${mode}"
   listen_hint "${S_LISTEN_HOST}" "${S_LISTEN_PORT}" "${S_TRUSTED_PROXIES}"
