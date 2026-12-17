@@ -817,6 +817,7 @@ EOF
     install -m 0644 "${d}/refresh-mtproxy-config.service" "${SYSTEMD_DIR}/refresh-mtproxy-config.service"
     install -m 0644 "${d}/refresh-mtproxy-config.timer"   "${SYSTEMD_DIR}/refresh-mtproxy-config.timer"
     install -m 0755 "${d}/refresh-mtproxy-config.sh"      /usr/local/sbin/refresh-mtproxy-config
+    write_mtproxy_dropin
   else
     install -d -m 0755 /usr/local/sbin
     sed 's/^systemctl try-restart mtproxy.service$/rc-service -s mtproxy restart >\/dev\/null/' \
@@ -828,6 +829,24 @@ EOF
   fi
 }
 
+# The bundled backend differs from the official build in two flags: it opens the
+# stats port only with --http-stats, and --address keeps both listeners on
+# loopback behind the nftables guard as well. A drop-in keeps the shipped unit
+# identical to upstream.
+write_mtproxy_dropin() {
+  local exec
+  exec="$(sed -n 's/^ExecStart=//p' "${SYSTEMD_DIR}/mtproxy.service" | head -n1)"
+  [[ "${exec}" == *" --aes-pwd "* ]] || die "mtproxy.service 的 ExecStart 格式不符合预期。"
+  install -d -m 0755 "${SYSTEMD_DIR}/mtproxy.service.d"
+  cat > "${SYSTEMD_DIR}/mtproxy.service.d/tproxy.conf" <<EOF
+# Managed by tproxy-server.sh
+[Service]
+ExecStart=
+ExecStart=${exec/ --aes-pwd / --address 127.0.0.1 --http-stats --aes-pwd }
+EOF
+  chmod 0644 "${SYSTEMD_DIR}/mtproxy.service.d/tproxy.conf"
+}
+
 # OpenRC equivalent of mtproxy.service + refresh-mtproxy-config.timer. There is no
 # nftables guard here, so both listeners are bound to loopback with --address.
 write_openrc_mtproxy() {
@@ -837,7 +856,7 @@ write_openrc_mtproxy() {
 description="Telegram MTProxy backend for tproxy-server"
 _env() { sed -n "s/^$1=//p" /etc/mtproxy/mtproxy.env 2>/dev/null | tail -n 1; }
 command=/opt/MTProxy/objs/bin/mtproto-proxy
-command_args="-u mtproxy -p 8888 -H 2398 -S $(_env MTPROXY_SECRET) $(_env MTPROXY_NAT_ARGS) --address 127.0.0.1 --aes-pwd /etc/mtproxy/proxy-secret /etc/mtproxy/proxy-multi.conf -M $(_env MTPROXY_WORKERS) -C $(_env MTPROXY_MAX_CONNECTIONS)"
+command_args="-u mtproxy -p 8888 -H 2398 -S $(_env MTPROXY_SECRET) $(_env MTPROXY_NAT_ARGS) --address 127.0.0.1 --http-stats --aes-pwd /etc/mtproxy/proxy-secret /etc/mtproxy/proxy-multi.conf -M $(_env MTPROXY_WORKERS) -C $(_env MTPROXY_MAX_CONNECTIONS)"
 command_user="mtproxy:mtproxy"
 directory=/opt/MTProxy
 supervisor=supervise-daemon
@@ -1373,7 +1392,7 @@ do_uninstall() {
     svc_disable_stop "${u}"
     rm -f "${SYSTEMD_DIR}/${u}" "/etc/init.d/${u%.service}"
   done
-  rm -rf "${SYSTEMD_DIR}/tproxy-server.service.d"
+  rm -rf "${SYSTEMD_DIR}/tproxy-server.service.d" "${SYSTEMD_DIR}/mtproxy.service.d"
   rm -f /var/log/tproxy-server.log /var/log/mtproxy.log /etc/periodic/daily/refresh-mtproxy-config
   svc_reload
   if have_cmd nft; then nft delete table inet tproxy_backend >/dev/null 2>&1 || true; fi

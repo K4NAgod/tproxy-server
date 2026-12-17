@@ -67,9 +67,9 @@ jobs:
           nat=""
           [ "${local_ip}" = "${public_ip}" ] || nat="--nat-info ${local_ip}:${public_ip}"
           secret="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-          # Same arguments as deploy/mtproxy.service, plus the loopback bind the
-          # OpenRC service uses.
-          sudo "${bin}" -u "$(id -un)" -p 8888 -H 2398 -S "${secret}" ${nat} --address 127.0.0.1 \
+          # Same arguments as deploy/mtproxy.service plus what the installer adds
+          # (loopback bind; teleproxy opens the stats port only with --http-stats).
+          sudo "${bin}" -u "$(id -un)" -p 8888 -H 2398 -S "${secret}" ${nat} --address 127.0.0.1 --http-stats \
             --aes-pwd "${work}/proxy-secret" "${work}/proxy-multi.conf" -M 1 -C 4096 \
             > "${work}/mtproxy.log" 2>&1 &
           pid=$!
