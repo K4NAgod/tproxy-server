@@ -3,7 +3,7 @@
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "[-] This script needs bash. Run (as root):" >&2
   [ -f /etc/alpine-release ] && echo "    apk add bash curl" >&2
-  echo "    bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)" >&2
+  echo "    bash <(curl -fsSL https://raw.githubusercontent.com/K4NAgod/tproxy-server/master/tproxy-server.sh)" >&2
   exit 1
 fi
 set -euo pipefail
@@ -27,7 +27,7 @@ set -euo pipefail
 # (healthz / readyz / metrics) always stays on loopback.
 #
 # Usage:
-#   bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/K4NAgod/tproxy-server/master/tproxy-server.sh)
 #   sudo bash tproxy-server.sh [1|2|3|4|5]
 #     1 install / reinstall   2 update relay binary   3 change transport mode
 #     4 show connection info  5 uninstall
@@ -88,7 +88,7 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 用法:
-  bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
+  bash <(curl -fsSL https://raw.githubusercontent.com/K4NAgod/tproxy-server/master/tproxy-server.sh)
   sudo bash tproxy-server.sh [1|2|3|4|5]
 
 菜单:

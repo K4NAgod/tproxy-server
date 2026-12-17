@@ -49,8 +49,7 @@ jobs:
             tar --owner=0 --group=0 --numeric-owner --sort=name --mtime='@0' \
               -C build -czf "dist/${name}.tar.gz" "${name}"
           done
-          install -m 0755 tproxy-server.sh dist/tproxy-server.sh
-          (cd dist && sha256sum tproxy-server-linux-*.tar.gz tproxy-server.sh > SHA256SUMS)
+          (cd dist && sha256sum tproxy-server-linux-*.tar.gz > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - name: Publish release

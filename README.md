@@ -13,7 +13,7 @@
 >   Releases 中预编译的 linux-amd64 / linux-arm64 二进制（sha256 校验），无需 Go：
 >
 >   ```bash
->   bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
+>   bash <(curl -fsSL https://raw.githubusercontent.com/K4NAgod/tproxy-server/master/tproxy-server.sh)
 >   ```
 >
 >   可选传输模式、监听地址、可信前置与 MTProxy 后端；非回环监听或 1024 以下端口时会
