@@ -26,9 +26,9 @@
 >   [teleproxy](https://github.com/teleproxy/teleproxy)（官方 TelegramMessenger/MTProxy
 >   经 GetPageSpeed/MTProxy 延续下来的维护分支，命令行与官方一致）在 Alpine 上全静态
 >   链接的 musl 构建，所以同一个二进制能在上述所有系统上运行。版本固定在
->   `release.yml` 的 `MTPROXY_COMMIT`；CI 会用 `deploy/mtproxy.service` 的参数实际连上
->   Telegram 做冒烟测试，再打包。systemd 下沿用上游 unit 与 nftables 防火墙；OpenRC
->   下用 `--address 127.0.0.1` 让 2398/8888 只监听回环。仍可选择使用本机已有的
+>   `release.yml` 的 `MTPROXY_COMMIT`。安装脚本给它加上 `--address 127.0.0.1
+>   --http-stats`（systemd 通过 `mtproxy.service.d/tproxy.conf` drop-in，上游 unit
+>   不变），2398/8888 只监听回环。仍可选择使用本机已有的
 >   MTProxy 后端。源码与许可证见包内 `mtproxy/SOURCE`、`GPLv2`、`LGPLv2`。
 > - 推送 `v*` tag 时 `.github/workflows/release.yml` 会测试、编译（relay 交叉编译，
 >   MTProxy 在原生 amd64 / arm64 runner 上编译）并发布 Release。
