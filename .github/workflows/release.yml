@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and publish, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.5"
+          cache: false
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build and package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            name="tproxy-server-linux-${arch}"
+            stage="build/${name}"
+            mkdir -p "${stage}/deploy"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -buildvcs=false -ldflags='-s -w' -o "${stage}/tproxy-server" ./cmd/tproxy-server
+            cp deploy/ensure-token-key.sh deploy/install-mtproxy.sh deploy/firewall.nft \
+               deploy/mtproxy.service deploy/tproxy-server.service deploy/tproxy-firewall.service \
+               deploy/refresh-mtproxy-config.service deploy/refresh-mtproxy-config.timer \
+               deploy/refresh-mtproxy-config.sh "${stage}/deploy/"
+            cp README.md config.example.json profiles.example.json "${stage}/"
+            chmod 0755 "${stage}/tproxy-server" "${stage}/deploy/"*.sh
+            tar --owner=0 --group=0 --numeric-owner --sort=name --mtime='@0' \
+              -C build -czf "dist/${name}.tar.gz" "${name}"
+          done
+          install -m 0755 tproxy-server.sh dist/tproxy-server.sh
+          (cd dist && sha256sum tproxy-server-linux-*.tar.gz tproxy-server.sh > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
+          fi

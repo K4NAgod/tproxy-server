@@ -2,40 +2,37 @@
 # --- POSIX sh guard (keep this block before any bash-only syntax) ---
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "[-] This script needs bash. Run (as root):" >&2
-  echo "    bash ./tproxy-server.sh" >&2
+  echo "    bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)" >&2
   exit 1
 fi
 set -euo pipefail
 
 # tproxy-server.sh
-# Interactive installer for tproxy-server (Telegram WEB proxy relay) without Caddy.
-# TLS is NOT terminated here: your own front end (nginx / haproxy / Xray fallback ...)
-# terminates TLS for the hostname and reverse-proxies every path to the relay.
-# This fork lets the relay listen on any IP and port, so that front end may run on
-# this host (loopback) or elsewhere (add its address to trusted_proxies). The admin
-# API (healthz / readyz / metrics) always stays on loopback.
+# Interactive installer / manager for the K4NAgod/tproxy-server fork (Telegram WEB
+# proxy relay) without Caddy. It installs the prebuilt linux-amd64 / linux-arm64
+# release binary (sha256 verified) instead of building from source.
 #
-# Run from a checkout of the fork to build that checkout; otherwise the source is
-# downloaded from GitHub (TP_REPO / TP_REF).
+# TLS is NOT terminated here: your own front end (nginx / haproxy / Xray fallback ...)
+# terminates TLS for the hostname and reverse-proxies every path to the relay. The
+# relay may listen on any IP and port, so that front end can run on this host
+# (loopback) or elsewhere (list its address in trusted_proxies). The admin API
+# (healthz / readyz / metrics) always stays on loopback.
 #
 # Usage:
-#   sudo bash tproxy-server.sh            # interactive menu
-#   sudo bash tproxy-server.sh 1          # install / reinstall
-#   sudo bash tproxy-server.sh 2          # update relay binary (upstream update-relay.sh)
-#   sudo bash tproxy-server.sh 3          # change transport (carrier) mode
-#   sudo bash tproxy-server.sh 4          # show connection info / links
-#   sudo bash tproxy-server.sh 5          # uninstall
+#   bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
+#   sudo bash tproxy-server.sh [1|2|3|4|5]
+#     1 install / reinstall   2 update relay binary   3 change transport mode
+#     4 show connection info  5 uninstall
 #
 # Layout after install:
 #   Internet :443 -> [your TLS front end] -> <listen ip>:8080 tproxy-server -> site
-#                                                      \-> 127.0.0.1:2398 official MTProxy
+#                                                       \-> 127.0.0.1:2398 MTProxy backend
 
 # ----------------------------------------------------------------------------
 # Environment overrides (any of these set => that prompt is skipped)
 # ----------------------------------------------------------------------------
 TP_REPO="${TP_REPO:-K4NAgod/tproxy-server}"
-TP_SOURCE="${TP_SOURCE:-auto}"                   # auto | local | github
-TP_REF="${TP_REF:-main}"                         # branch, tag or commit to build
+TP_VERSION="${TP_VERSION:-latest}"               # release tag, e.g. v0.1.0, or latest
 TP_HOSTNAME="${TP_HOSTNAME:-}"
 TP_SECRET="${TP_SECRET:-}"                       # 32 hex, optional dd prefix; empty = prompt/generate
 TP_BASE_PATH="${TP_BASE_PATH:-}"                 # slug | none | random
@@ -46,10 +43,10 @@ TP_LISTEN_HOST="${TP_LISTEN_HOST:-}"             # relay listen IP: 127.0.0.1 | 
 TP_LISTEN_PORT="${TP_LISTEN_PORT:-}"             # relay listen port (default 8080)
 TP_TRUSTED_PROXIES="${TP_TRUSTED_PROXIES:-}"     # comma list of front-end IP/CIDR; "none" = loopback only
 TP_ADMIN_PORT="${TP_ADMIN_PORT:-}"               # admin loopback port (default 8081)
+TP_BACKEND="${TP_BACKEND:-}"                     # official | 127.0.0.1:<port> of an existing MTProxy
 TP_STATIC_ROUTES="${TP_STATIC_ROUTES:-exact}"
 TP_MTPROXY_WORKERS="${TP_MTPROXY_WORKERS:-}"
 TP_MTPROXY_MAX_CONNECTIONS="${TP_MTPROXY_MAX_CONNECTIONS:-4096}"
-TP_SKIP_TESTS="${TP_SKIP_TESTS:-0}"              # 1 = skip `go test ./...` before building
 TP_ASSUME_YES="${TP_ASSUME_YES:-0}"              # 1 = no final confirmation
 TP_MENU_CHOICE="${TP_MENU_CHOICE:-}"
 
@@ -58,13 +55,14 @@ STATE_FILE="${ETC_DIR}/install.env"
 CONFIG_FILE="${ETC_DIR}/config.json"
 PROFILES_FILE="${ETC_DIR}/profiles.json"
 NGINX_EXAMPLE="${ETC_DIR}/nginx-tproxy.conf.example"
+BIN=/usr/local/bin/tproxy-server
 SITE_ROOT=/srv/tproxy-site
 SYSTEMD_DIR=/etc/systemd/system
+OFFICIAL_BACKEND="127.0.0.1:2398"
 
-GO_VERSION=1.26.5
-GO_SHA256=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053
-
-SRC_DIR=""
+ARCH=""
+PKG_DIR=""
+PKG_VERSION=""
 WORK_DIR=""
 
 log()  { echo -e "\033[1;32m[+]\033[0m $*" >&2; }
@@ -77,18 +75,20 @@ cleanup() { [[ -z "${WORK_DIR}" ]] || rm -rf -- "${WORK_DIR}"; }
 trap cleanup EXIT
 
 usage() {
-  cat <<EOF
+  cat <<'EOF'
 用法:
+  bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
   sudo bash tproxy-server.sh [1|2|3|4|5]
 
 菜单:
-  1) 安装 / 重装 tproxy-server（无 Caddy，TLS 由你自己的前置终止）
-  2) 更新 relay 程序（拉取最新源码，测试、构建、失败自动回滚）
+  1) 安装 / 重装（下载预编译二进制，无 Caddy，TLS 由你自己的前置终止）
+  2) 更新 relay 程序（下载新版本，校验、替换，失败自动回滚）
   3) 切换传输模式 (carrier_mode)
   4) 查看连接信息 / 分享链接 / 前置配置示例
   5) 卸载
 
 环境变量（设置后跳过对应的交互提问）:
+  TP_VERSION=latest|v0.1.0            安装 / 更新的 Release 版本
   TP_HOSTNAME=proxy.example.com       对外域名
   TP_SECRET=<32 hex>                  MTProxy 密钥（留空则询问，可自动生成）
   TP_BASE_PATH=random|none|<slug>     路径前缀（默认 random）
@@ -99,17 +99,15 @@ usage() {
   TP_LISTEN_PORT=8080                 relay 监听端口（< 1024 会自动授予 CAP_NET_BIND_SERVICE）
   TP_TRUSTED_PROXIES=10.0.0.2,10.1.0.0/16  可信前置（只信任它们的 X-Forwarded-For；none=仅本机）
   TP_ADMIN_PORT=8081                  管理接口端口（固定监听 127.0.0.1）
-  TP_SOURCE=auto|local|github         源码来源（auto: 在仓库内运行则用本地源码）
+  TP_BACKEND=official|127.0.0.1:2398  MTProxy 后端：编译官方版（仅 x86_64）或使用已有后端
   TP_MTPROXY_WORKERS=1 TP_MTPROXY_MAX_CONNECTIONS=4096
-  TP_REPO=K4NAgod/tproxy-server TP_REF=main   下载构建的仓库与分支 / tag / commit
-  TP_SKIP_TESTS=1                     跳过 go test
   TP_ASSUME_YES=1                     跳过最终确认
   TP_MENU_CHOICE=1..5                 跳过菜单
 EOF
 }
 
 # ----------------------------------------------------------------------------
-# TTY prompt helpers (work under `curl | bash` by reading /dev/tty)
+# TTY prompt helpers (work under `bash <(curl ...)` and `curl | bash` via /dev/tty)
 # ----------------------------------------------------------------------------
 can_prompt_on_tty() { { : </dev/tty >/dev/tty; } 2>/dev/null; }
 
@@ -150,93 +148,87 @@ confirm() {
 # Preflight
 # ----------------------------------------------------------------------------
 need_root() {
-  [[ "${EUID}" -eq 0 ]] || die "请以 root 运行: sudo bash $0"
+  [[ "${EUID}" -eq 0 ]] || die "请以 root 运行（sudo -i 后再执行，或 sudo bash tproxy-server.sh）。"
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64)  ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "不支持的架构: $(uname -m)（仅提供 linux-amd64 / linux-arm64）。" ;;
+  esac
 }
 
 preflight() {
   need_root
-  [[ "$(uname -m)" == "x86_64" ]] || die "官方 MTProxy 只支持 x86_64 服务器（当前: $(uname -m)）。"
+  detect_arch
   have_cmd systemctl && [[ -d /run/systemd/system ]] || die "需要 systemd（Debian 12+ / Ubuntu 22.04+）。"
   have_cmd apt-get || die "需要基于 apt 的系统（Debian 12+ / Ubuntu 22.04+）。"
 }
 
 install_base_packages() {
-  log "安装基础依赖 ..."
+  local missing=() pkg
+  for pkg in ca-certificates curl nftables tar gzip coreutils iproute2; do
+    dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q 'install ok installed' || missing+=("${pkg}")
+  done
+  [[ ${#missing[@]} -eq 0 ]] && return 0
+  log "安装基础依赖: ${missing[*]}"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends \
-    ca-certificates curl nftables tar gzip coreutils iproute2 >/dev/null
+  apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
 }
 
 curl_https() {
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"
 }
 
-local_source_dir() {
-  local dir
-  dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)" || return 1
-  [[ -f "${dir}/go.mod" && -f "${dir}/deploy/install-mtproxy.sh" && -d "${dir}/cmd/tproxy-server" ]] || return 1
-  printf '%s' "${dir}"
+# Resolve "latest" to a concrete tag through the release redirect (no API rate limit).
+resolve_version() {
+  local wanted="$1" url
+  if [[ "${wanted}" != "latest" ]]; then
+    printf '%s' "${wanted}"; return 0
+  fi
+  url="$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --output /dev/null --write-out '%{url_effective}' "https://github.com/${TP_REPO}/releases/latest")" \
+    || die "无法获取 ${TP_REPO} 的最新 Release。"
+  [[ "${url}" == */releases/tag/* ]] || die "${TP_REPO} 还没有发布任何 Release。"
+  printf '%s' "${url##*/}"
 }
 
-fetch_source() {
-  WORK_DIR="$(mktemp -d /tmp/tproxy-src.XXXXXX)"
-  chmod 0711 "${WORK_DIR}"
-  local local_dir=""
-  if [[ "${TP_SOURCE}" != "github" ]] && local_dir="$(local_source_dir)"; then
-    SRC_DIR="${local_dir}"
-    log "使用本地源码: ${SRC_DIR}（如需最新代码请先 git pull）"
-    return 0
-  fi
-  [[ "${TP_SOURCE}" != "local" ]] || die "TP_SOURCE=local，但脚本不在 tproxy-server 仓库目录中。"
-  SRC_DIR="${WORK_DIR}/tproxy-server"
-  mkdir -p "${SRC_DIR}"
-  log "下载源码 ${TP_REPO}@${TP_REF} ..."
-  curl_https --output "${WORK_DIR}/src.tar.gz" \
-    "https://codeload.github.com/${TP_REPO}/tar.gz/${TP_REF}"
-  tar -C "${SRC_DIR}" --strip-components=1 -xzf "${WORK_DIR}/src.tar.gz"
-  [[ -f "${SRC_DIR}/deploy/install-mtproxy.sh" && -f "${SRC_DIR}/go.mod" ]] \
-    || die "源码结构不符合预期（缺少 deploy/install-mtproxy.sh 或 go.mod）。"
-  chmod -R a+rX "${SRC_DIR}"
-}
-
-ensure_go() {
-  GO_BIN=""
-  local found version
-  for found in "$(command -v go 2>/dev/null || true)" /opt/go*/bin/go; do
-    [[ -n "${found}" && -x "${found}" ]] || continue
-    version="$("${found}" env GOVERSION 2>/dev/null || true)"
-    if [[ "${version}" =~ ^go1\.([0-9]+) ]] && (( BASH_REMATCH[1] >= 20 )); then
-      GO_BIN="${found}"; break
-    fi
-  done
-  if [[ -n "${GO_BIN}" ]]; then
-    log "使用已有 Go: ${GO_BIN}"
-    return 0
-  fi
-  log "安装 Go ${GO_VERSION}（校验 sha256）..."
-  local archive="${WORK_DIR}/go.tar.gz" dir="${WORK_DIR}/go-extract"
-  curl_https --output "${archive}" "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
-  [[ "$(sha256sum "${archive}" | awk '{print $1}')" == "${GO_SHA256}" ]] || die "Go 压缩包校验失败。"
-  mkdir -p "${dir}"
-  tar -C "${dir}" -xzf "${archive}"
-  [[ -e "/opt/go${GO_VERSION}" ]] || mv "${dir}/go" "/opt/go${GO_VERSION}"
-  GO_BIN="/opt/go${GO_VERSION}/bin/go"
+# Download, verify and unpack the release archive for this architecture into PKG_DIR.
+fetch_release() {
+  local version asset base sums expected actual
+  [[ -n "${WORK_DIR}" ]] || { WORK_DIR="$(mktemp -d /tmp/tproxy-release.XXXXXX)"; chmod 0711 "${WORK_DIR}"; }
+  version="$(resolve_version "${TP_VERSION}")"
+  asset="tproxy-server-linux-${ARCH}.tar.gz"
+  base="https://github.com/${TP_REPO}/releases/download/${version}"
+  log "下载 ${TP_REPO} ${version} (${asset}) ..."
+  curl_https --output "${WORK_DIR}/${asset}" "${base}/${asset}"
+  curl_https --output "${WORK_DIR}/SHA256SUMS" "${base}/SHA256SUMS"
+  sums="${WORK_DIR}/SHA256SUMS"
+  expected="$(awk -v f="${asset}" '$2 == f || $2 == "*" f {print $1}' "${sums}" | head -n1)"
+  [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || die "SHA256SUMS 中没有 ${asset}。"
+  actual="$(sha256sum "${WORK_DIR}/${asset}" | awk '{print $1}')"
+  [[ "${actual}" == "${expected}" ]] || die "${asset} 校验失败（期望 ${expected}，实际 ${actual}）。"
+  log "sha256 校验通过。"
+  PKG_DIR="${WORK_DIR}/pkg"
+  rm -rf "${PKG_DIR}"; mkdir -p "${PKG_DIR}"
+  tar -C "${PKG_DIR}" --strip-components=1 -xzf "${WORK_DIR}/${asset}"
+  [[ -x "${PKG_DIR}/tproxy-server" && -f "${PKG_DIR}/deploy/tproxy-server.service" ]] \
+    || die "Release 包结构不符合预期。"
+  PKG_VERSION="${version}"
 }
 
 # ----------------------------------------------------------------------------
-# Validation
+# Validation helpers
 # ----------------------------------------------------------------------------
 valid_hostname()  { [[ "$1" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ && "$1" == *.* ]]; }
 valid_secret()    { [[ "$1" =~ ^([0-9a-f]{32}|dd[0-9a-f]{32})$ ]]; }
 valid_base_path() { [[ -z "$1" ]] || { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)*$ ]] && (( ${#1} <= 128 )); }; }
 valid_port()      { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 valid_upstream()  { [[ "$1" =~ ^http://(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]):[1-9][0-9]{0,4}$ ]]; }
+valid_backend()   { [[ "$1" =~ ^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]):[1-9][0-9]{0,4}$ ]]; }
 valid_mode()      { [[ "$1" =~ ^(https|https-lanes|websocket|websocket-lanes)$ ]]; }
-
-gen_secret()    { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
-gen_base_path() { head -c 10 /dev/urandom | base32 | tr 'A-Z' 'a-z'; }
-
 valid_ip() {
   [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && return 0
   [[ "$1" == *:* && "$1" =~ ^[0-9A-Fa-f:.]+$ ]]
@@ -263,6 +255,9 @@ trusted_json() {
   printf '[%s]' "${out}"
 }
 
+gen_secret()    { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+gen_base_path() { head -c 10 /dev/urandom | base32 | tr 'A-Z' 'a-z'; }
+
 port_in_use() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 
 # ----------------------------------------------------------------------------
@@ -274,11 +269,15 @@ load_state() {
   source "${STATE_FILE}"
   S_LISTEN_HOST="${S_LISTEN_HOST:-127.0.0.1}"
   S_TRUSTED_PROXIES="${S_TRUSTED_PROXIES:-}"
+  S_BACKEND="${S_BACKEND:-${OFFICIAL_BACKEND}}"
+  S_BACKEND_KIND="${S_BACKEND_KIND:-official}"
+  S_VERSION="${S_VERSION:-unknown}"
 }
 
 save_state() {
   install -d -m 0750 -o root -g tproxy "${ETC_DIR}"
   {
+    printf 'S_VERSION=%q\n' "${VERSION_V}"
     printf 'S_HOSTNAME=%q\n' "${HOSTNAME_V}"
     printf 'S_BASE_PATH=%q\n' "${BASE_PATH_V}"
     printf 'S_MODE=%q\n' "${MODE_V}"
@@ -287,9 +286,21 @@ save_state() {
     printf 'S_TRUSTED_PROXIES=%q\n' "${TRUSTED_PROXIES_V}"
     printf 'S_ADMIN_PORT=%q\n' "${ADMIN_PORT_V}"
     printf 'S_SITE_UPSTREAM=%q\n' "${SITE_UPSTREAM_V}"
+    printf 'S_BACKEND=%q\n' "${BACKEND_V}"
+    printf 'S_BACKEND_KIND=%q\n' "${BACKEND_KIND_V}"
   } > "${STATE_FILE}.tmp"
   chmod 0600 "${STATE_FILE}.tmp"
   mv -f "${STATE_FILE}.tmp" "${STATE_FILE}"
+}
+
+# Re-save the loaded state with selected fields changed: save_state_from_loaded VAR_V=value ...
+save_state_from_loaded() {
+  local VERSION_V="${S_VERSION}" HOSTNAME_V="${S_HOSTNAME}" BASE_PATH_V="${S_BASE_PATH}" MODE_V="${S_MODE:-}" \
+    LISTEN_HOST_V="${S_LISTEN_HOST}" LISTEN_PORT_V="${S_LISTEN_PORT}" TRUSTED_PROXIES_V="${S_TRUSTED_PROXIES}" \
+    ADMIN_PORT_V="${S_ADMIN_PORT}" SITE_UPSTREAM_V="${S_SITE_UPSTREAM}" BACKEND_V="${S_BACKEND}" \
+    BACKEND_KIND_V="${S_BACKEND_KIND}" kv
+  for kv in "$@"; do printf -v "${kv%%=*}" '%s' "${kv#*=}"; done
+  save_state
 }
 
 profile_secret() {
@@ -304,10 +315,10 @@ profile_mode() {
 }
 
 write_profiles() {
-  local secret="$1" mode="$2" tmp
+  local secret="$1" mode="$2" backend="$3" tmp
   tmp="$(mktemp "${ETC_DIR}/profiles.json.XXXXXX")"
-  printf '{"profiles":[{"name":"default","secret":"%s","backend":"127.0.0.1:2398","carrier_mode":"%s"}]}\n' \
-    "${secret}" "${mode}" > "${tmp}"
+  printf '{"profiles":[{"name":"default","secret":"%s","backend":"%s","carrier_mode":"%s"}]}\n' \
+    "${secret}" "${backend}" "${mode}" > "${tmp}"
   chown root:tproxy "${tmp}"
   chmod 0400 "${tmp}"
   mv -f "${tmp}" "${PROFILES_FILE}"
@@ -328,12 +339,11 @@ EOF
 }
 
 select_mode() {
-  local __var="$1" default="${2:-websocket}" __pick=""
+  local __var="$1" default="${2:-websocket}" __pick="" default_num
   if [[ -n "${TP_MODE}" ]]; then
     valid_mode "${TP_MODE}" || die "TP_MODE 无效: ${TP_MODE}"
     printf -v "${__var}" '%s' "${TP_MODE}"; return 0
   fi
-  local default_num
   case "${default}" in https) default_num=1;; https-lanes) default_num=2;; websocket) default_num=3;; *) default_num=4;; esac
   while true; do
     print_mode_menu
@@ -349,6 +359,42 @@ select_mode() {
   done
 }
 
+collect_backend() {
+  local answer="" pick="${TP_BACKEND}"
+  if [[ -z "${pick}" ]]; then
+    if [[ "${ARCH}" != "amd64" ]]; then
+      warn "官方 MTProxy 只能在 x86_64 上编译；${ARCH} 上需要使用你已有的 MTProxy 后端。"
+      pick=external
+    else
+      local default=1
+      [[ "${S_BACKEND_KIND:-official}" == "external" ]] && default=2
+      cat >/dev/tty <<'EOF'
+
+MTProxy 后端（relay 把每条流转发到这里）:
+  1) 编译安装官方 MTProxy（127.0.0.1:2398，含每日配置刷新与本机防火墙规则）
+  2) 使用本机已运行的 MTProxy 后端（回环地址，密钥必须与该后端一致）
+EOF
+      ask answer "请输入 [1-2]" "${default}"
+      case "${answer}" in 1) pick=official ;; 2) pick=external ;; *) die "无效选择: ${answer}" ;; esac
+    fi
+  fi
+  if [[ "${pick}" == "official" ]]; then
+    [[ "${ARCH}" == "amd64" ]] || die "官方 MTProxy 只支持 x86_64，请改用已有后端（TP_BACKEND=127.0.0.1:<端口>）。"
+    BACKEND_KIND_V=official
+    BACKEND_V="${OFFICIAL_BACKEND}"
+    return 0
+  fi
+  BACKEND_KIND_V=external
+  BACKEND_V="${pick}"
+  if [[ "${BACKEND_V}" == "external" ]]; then
+    local prev=""
+    [[ "${S_BACKEND_KIND:-}" == "external" ]] && prev="${S_BACKEND}"
+    ask BACKEND_V "MTProxy 后端地址" "${prev:-127.0.0.1:2398}"
+  fi
+  valid_backend "${BACKEND_V}" || die "后端必须是 <数字回环地址>:<端口>，如 127.0.0.1:2398"
+  warn "请确认后端 ${BACKEND_V} 使用与下一步相同的 MTProxy 密钥。"
+}
+
 collect_inputs() {
   local old_secret="" answer=""
   load_state || true
@@ -362,12 +408,17 @@ collect_inputs() {
     valid_hostname "${HOSTNAME_V}" || err "域名格式不正确。"
   done
 
+  # MTProxy backend
+  collect_backend
+
   # Secret
   SECRET_V="${TP_SECRET}"
   old_secret="$(profile_secret 2>/dev/null || true)"
   if [[ -z "${SECRET_V}" ]]; then
     if [[ -n "${old_secret}" ]] && confirm "检测到已有密钥，沿用它（客户端无需更改）?" y; then
       SECRET_V="${old_secret}"
+    elif [[ "${BACKEND_KIND_V}" == "external" ]]; then
+      ask_secret SECRET_V "已有后端的 MTProxy 密钥（32 位小写 hex，可带 dd 前缀）"
     else
       ask_secret SECRET_V "MTProxy 密钥（32 位小写 hex，可带 dd 前缀；直接回车自动生成）"
       if [[ -z "${SECRET_V}" ]]; then
@@ -444,7 +495,7 @@ EOF
   elif [[ -n "${SITE_UPSTREAM_V}" ]]; then
     valid_upstream "${SITE_UPSTREAM_V}" || die "上游必须是 http://<数字回环地址>:<端口>"
   elif [[ ! -f "${SITE_ROOT}/index.html" ]]; then
-    die "首次安装需要提供静态站目录或回环上游（见上游 PUBLIC_SITE.md）。"
+    die "首次安装需要提供静态站目录或回环上游（见 PUBLIC_SITE.md）。"
   fi
 
   # Relay listener: any IP and port
@@ -496,37 +547,45 @@ EOF
     fi
     [[ "${tp}" == "none" ]] && tp=""
     tp="${tp//[[:space:]]/}"
-    local item IFS_SAVE="${IFS}"
+    local item ifs_save="${IFS}"
     IFS=','
     for item in ${tp}; do
-      [[ -z "${item}" ]] || valid_cidr "${item}" || { IFS="${IFS_SAVE}"; die "可信前置格式无效: ${item}"; }
+      [[ -z "${item}" ]] || valid_cidr "${item}" || { IFS="${ifs_save}"; die "可信前置格式无效: ${item}"; }
     done
-    IFS="${IFS_SAVE}"
+    IFS="${ifs_save}"
     TRUSTED_PROXIES_V="${tp}"
   fi
+
   ADMIN_PORT_V="${TP_ADMIN_PORT:-${S_ADMIN_PORT:-8081}}"
   valid_port "${ADMIN_PORT_V}" || die "端口无效: ${ADMIN_PORT_V}"
   [[ "${LISTEN_PORT_V}" != "${ADMIN_PORT_V}" ]] || die "relay 端口与管理端口不能相同。"
-  local p
+  local p backend_port="${BACKEND_V##*:}"
   for p in "${LISTEN_PORT_V}" "${ADMIN_PORT_V}"; do
-    if [[ "${p}" =~ ^(2398|8888)$ ]]; then die "端口 ${p} 被 MTProxy 占用，换一个。"; fi
+    if [[ "${p}" == "${backend_port}" || ( "${BACKEND_KIND_V}" == "official" && "${p}" == 8888 ) ]]; then
+      die "端口 ${p} 已被 MTProxy 后端使用，换一个。"
+    fi
     if port_in_use "${p}" && ! systemctl is-active --quiet tproxy-server.service; then
       die "端口 ${p} 已被其他程序占用: $(ss -Hltnp "sport = :${p}" 2>/dev/null | head -n1)"
     fi
   done
 
-  # MTProxy workers
-  WORKERS_V="${TP_MTPROXY_WORKERS}"
-  [[ -n "${WORKERS_V}" ]] || ask WORKERS_V "MTProxy worker 数（首次部署建议 1）" 1
+  # MTProxy workers (official backend only)
+  WORKERS_V="${TP_MTPROXY_WORKERS:-1}"
+  if [[ "${BACKEND_KIND_V}" == "official" && -z "${TP_MTPROXY_WORKERS}" ]]; then
+    ask WORKERS_V "MTProxy worker 数（首次部署建议 1）" 1
+  fi
   [[ "${WORKERS_V}" =~ ^[1-9][0-9]*$ ]] && (( WORKERS_V <= 256 )) || die "worker 数必须在 1-256 之间。"
   [[ "${TP_MTPROXY_MAX_CONNECTIONS}" =~ ^[1-9][0-9]*$ ]] || die "TP_MTPROXY_MAX_CONNECTIONS 必须为正整数。"
   [[ "${TP_STATIC_ROUTES}" =~ ^(exact|legacy)$ ]] || die "TP_STATIC_ROUTES 必须是 exact 或 legacy。"
 }
 
 print_summary() {
+  local backend_desc="${BACKEND_V}（已有后端）"
+  [[ "${BACKEND_KIND_V}" == "official" ]] && backend_desc="${BACKEND_V}（编译官方 MTProxy，workers=${WORKERS_V}）"
   cat >&2 <<EOF
 
 ==================== 安装确认 ====================
+  版本          : ${TP_REPO} ${TP_VERSION} (linux-${ARCH})
   域名          : ${HOSTNAME_V}
   路径前缀      : ${BASE_PATH_V:-<根路径>}
   传输模式      : ${MODE_V}
@@ -534,8 +593,7 @@ print_summary() {
   relay 监听    : $(join_hostport "${LISTEN_HOST_V}" "${LISTEN_PORT_V}")
   可信前置      : 本机回环${TRUSTED_PROXIES_V:+, ${TRUSTED_PROXIES_V}}
   管理接口      : 127.0.0.1:${ADMIN_PORT_V}
-  MTProxy       : 127.0.0.1:2398, workers=${WORKERS_V}
-  源码版本      : ${TP_REPO}@${TP_REF}
+  MTProxy 后端  : ${backend_desc}
   TLS           : 不安装 Caddy，需要你自己的前置终止 TLS
 ==================================================
 EOF
@@ -566,12 +624,34 @@ detect_nat_args() {
   fi
 }
 
+install_official_mtproxy() {
+  log "编译官方 MTProxy（固定 commit，校验 sha256，需要几分钟）..."
+  bash "${PKG_DIR}/deploy/install-mtproxy.sh"
+  local backend_secret="${SECRET_V}"
+  if [[ "${backend_secret}" == dd* && ${#backend_secret} -eq 34 ]]; then backend_secret="${backend_secret:2}"; fi
+  detect_nat_args
+  cat > /etc/mtproxy/mtproxy.env <<EOF
+MTPROXY_SECRET=${backend_secret}
+MTPROXY_WORKERS=${WORKERS_V}
+MTPROXY_MAX_CONNECTIONS=${TP_MTPROXY_MAX_CONNECTIONS}
+MTPROXY_NAT_ARGS=${MTPROXY_NAT_ARGS_V}
+EOF
+  chown root:mtproxy /etc/mtproxy/mtproxy.env
+  chmod 0640 /etc/mtproxy/mtproxy.env
+  local d="${PKG_DIR}/deploy"
+  install -m 0644 "${d}/mtproxy.service"                "${SYSTEMD_DIR}/mtproxy.service"
+  install -m 0644 "${d}/refresh-mtproxy-config.service" "${SYSTEMD_DIR}/refresh-mtproxy-config.service"
+  install -m 0644 "${d}/refresh-mtproxy-config.timer"   "${SYSTEMD_DIR}/refresh-mtproxy-config.timer"
+  install -m 0755 "${d}/refresh-mtproxy-config.sh"      /usr/local/sbin/refresh-mtproxy-config
+}
+
 install_site() {
   install -d -o root -g root -m 0755 "${SITE_ROOT}"
   [[ -n "${SITE_DIR_V}" ]] || return 0
   if [[ -e "${SITE_ROOT}/index.html" ]]; then
     if [[ "${SITE_DIR_V}" != "$(cd "${SITE_ROOT}" && pwd -P)" ]] && confirm "${SITE_ROOT} 已有站点，用 ${SITE_DIR_V} 覆盖?" n; then
-      local backup="${SITE_ROOT}.bak.$(date +%Y%m%d%H%M%S)"
+      local backup
+      backup="${SITE_ROOT}.bak.$(date +%Y%m%d%H%M%S)"
       mv "${SITE_ROOT}" "${backup}"
       log "旧站点已备份到 ${backup}"
       install -d -o root -g root -m 0755 "${SITE_ROOT}"
@@ -588,14 +668,14 @@ install_site() {
 }
 
 write_config() {
-  local public_source backend_secret="${SECRET_V}"
+  local public_source
   if [[ -n "${SITE_UPSTREAM_V}" ]]; then
     public_source="  \"public_upstream\": \"${SITE_UPSTREAM_V}\","
   else
     public_source="  \"public_dir\": \"${SITE_ROOT}\","
   fi
   install -d -o root -g tproxy -m 0750 "${ETC_DIR}"
-  bash "${SRC_DIR}/deploy/ensure-token-key.sh"
+  bash "${PKG_DIR}/deploy/ensure-token-key.sh"
   cat > "${CONFIG_FILE}" <<EOF
 {
   "public_hostname": "${HOSTNAME_V}",
@@ -610,29 +690,14 @@ ${public_source}
 EOF
   chown root:tproxy "${CONFIG_FILE}"
   chmod 0640 "${CONFIG_FILE}"
-  write_profiles "${SECRET_V}" "${MODE_V}"
-
-  if [[ "${backend_secret}" == dd* && ${#backend_secret} -eq 34 ]]; then backend_secret="${backend_secret:2}"; fi
-  detect_nat_args
-  cat > /etc/mtproxy/mtproxy.env <<EOF
-MTPROXY_SECRET=${backend_secret}
-MTPROXY_WORKERS=${WORKERS_V}
-MTPROXY_MAX_CONNECTIONS=${TP_MTPROXY_MAX_CONNECTIONS}
-MTPROXY_NAT_ARGS=${MTPROXY_NAT_ARGS_V}
-EOF
-  chown root:mtproxy /etc/mtproxy/mtproxy.env
-  chmod 0640 /etc/mtproxy/mtproxy.env
+  write_profiles "${SECRET_V}" "${MODE_V}" "${BACKEND_V}"
 }
 
-install_units() {
-  local d="${SRC_DIR}/deploy"
-  install -m 0644 "${d}/tproxy-server.service"          "${SYSTEMD_DIR}/tproxy-server.service"
-  install -m 0644 "${d}/mtproxy.service"                "${SYSTEMD_DIR}/mtproxy.service"
-  install -m 0644 "${d}/tproxy-firewall.service"        "${SYSTEMD_DIR}/tproxy-firewall.service"
-  install -m 0644 "${d}/refresh-mtproxy-config.service" "${SYSTEMD_DIR}/refresh-mtproxy-config.service"
-  install -m 0644 "${d}/refresh-mtproxy-config.timer"   "${SYSTEMD_DIR}/refresh-mtproxy-config.timer"
-  install -m 0644 "${d}/firewall.nft"                   "${ETC_DIR}/firewall.nft"
-  install -m 0755 "${d}/refresh-mtproxy-config.sh"      /usr/local/sbin/refresh-mtproxy-config
+install_relay_units() {
+  local d="${PKG_DIR}/deploy"
+  install -m 0644 "${d}/tproxy-server.service"   "${SYSTEMD_DIR}/tproxy-server.service"
+  install -m 0644 "${d}/tproxy-firewall.service" "${SYSTEMD_DIR}/tproxy-firewall.service"
+  install -m 0644 "${d}/firewall.nft"            "${ETC_DIR}/firewall.nft"
 }
 
 # The stock unit pins the relay to localhost traffic (IPAddressAllow=localhost) and
@@ -671,6 +736,13 @@ retire_upstream_caddy() {
     rmdir "${SYSTEMD_DIR}/caddy.service.d" 2>/dev/null || true
     log "Caddy 已停用（二进制 /usr/local/bin/caddy 与 /etc/caddy 保留，可自行删除）。"
   fi
+}
+
+retire_official_mtproxy() {
+  # Switching to an external backend: stop the official one this script installed.
+  [[ -f "${SYSTEMD_DIR}/mtproxy.service" ]] || return 0
+  systemctl disable --now refresh-mtproxy-config.timer mtproxy.service >/dev/null 2>&1 || true
+  log "已停用之前安装的官方 MTProxy（文件保留在 /opt/MTProxy 与 /etc/mtproxy）。"
 }
 
 write_nginx_example() {
@@ -729,10 +801,10 @@ EOF
   chmod 0644 "${NGINX_EXAMPLE}"
 }
 
-wait_ready() {
-  local port="$1" attempt
+wait_for() {
+  local url="$1" attempt
   for ((attempt = 0; attempt < 20; attempt++)); do
-    curl --fail --silent --output /dev/null "http://127.0.0.1:${port}/readyz" && return 0
+    curl --fail --silent --output /dev/null "${url}" && return 0
     sleep 1
   done
   return 1
@@ -749,46 +821,42 @@ do_install() {
 
   umask 077
   install_base_packages
-  fetch_source
-
-  log "构建官方 MTProxy（固定 commit，校验 sha256）..."
-  bash "${SRC_DIR}/deploy/install-mtproxy.sh"
+  fetch_release
+  VERSION_V="${PKG_VERSION}"
 
   id tproxy >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin tproxy
 
-  ensure_go
-  export GOFLAGS="-buildvcs=false"
-  if [[ "${TP_SKIP_TESTS}" != "1" ]]; then
-    log "运行 go test ./... （可设 TP_SKIP_TESTS=1 跳过）..."
-    (cd "${SRC_DIR}" && "${GO_BIN}" test ./...)
+  if [[ "${BACKEND_KIND_V}" == "official" ]]; then
+    install_official_mtproxy
+  else
+    retire_official_mtproxy
   fi
-  log "构建 tproxy-server ..."
-  (cd "${SRC_DIR}" && "${GO_BIN}" build -trimpath -ldflags='-s -w' -o "${WORK_DIR}/tproxy-server" ./cmd/tproxy-server)
-  install -o root -g root -m 0755 "${WORK_DIR}/tproxy-server" /usr/local/bin/tproxy-server
 
+  install -o root -g root -m 0755 "${PKG_DIR}/tproxy-server" "${BIN}"
   install_site
   write_config
-  install_units
+  install_relay_units
   write_listen_dropin
   save_state
   write_nginx_example
 
-  /usr/local/bin/tproxy-server -config "${CONFIG_FILE}" -profiles-file "${PROFILES_FILE}" -check \
-    || die "配置校验失败。"
+  "${BIN}" -config "${CONFIG_FILE}" -profiles-file "${PROFILES_FILE}" -check || die "配置校验失败。"
 
   retire_upstream_caddy
 
   log "启动服务 ..."
   systemctl daemon-reload
   systemctl enable --now tproxy-firewall.service
-  systemctl enable --now mtproxy.service
-  systemctl restart mtproxy.service
+  if [[ "${BACKEND_KIND_V}" == "official" ]]; then
+    systemctl enable --now mtproxy.service
+    systemctl restart mtproxy.service
+    systemctl enable --now refresh-mtproxy-config.timer
+  fi
   systemctl enable --now tproxy-server.service
   systemctl restart tproxy-server.service
-  systemctl enable --now refresh-mtproxy-config.timer
 
-  if wait_ready "${ADMIN_PORT_V}"; then
-    log "relay 与 MTProxy 均已就绪。"
+  if wait_for "http://127.0.0.1:${ADMIN_PORT_V}/readyz"; then
+    log "relay 与 MTProxy 后端均已就绪。"
   else
     warn "relay 20 秒内未就绪，排查: journalctl -u tproxy-server -u mtproxy -n 100 --no-pager"
   fi
@@ -799,32 +867,64 @@ do_install() {
 # Menu actions
 # ----------------------------------------------------------------------------
 require_installed() {
-  [[ -f "${CONFIG_FILE}" && -f "${PROFILES_FILE}" ]] || die "未检测到安装，请先执行选项 1。"
+  [[ -f "${CONFIG_FILE}" && -f "${PROFILES_FILE}" && -x "${BIN}" ]] || die "未检测到安装，请先执行选项 1。"
   load_state || die "缺少 ${STATE_FILE}（不是由本脚本安装？请先用选项 1 重装）。"
 }
 
 do_update() {
-  need_root
+  preflight
   require_installed
   install_base_packages
-  fetch_source
-  [[ -f "${SRC_DIR}/deploy/update-relay.sh" ]] || die "上游源码中没有 deploy/update-relay.sh"
-  [[ "${S_ADMIN_PORT}" == "8081" ]] || warn "上游更新脚本按 127.0.0.1:8081 做健康检查，自定义管理端口时其回滚判断可能失效。"
-  ensure_go
-  PATH="$(dirname "${GO_BIN}"):${PATH}"
-  export PATH GOFLAGS="-buildvcs=false"
-  bash "${SRC_DIR}/deploy/update-relay.sh"
+  local target health ready was_ready=""
+  target="$(resolve_version "${TP_VERSION}")"
+  if [[ "${target}" == "${S_VERSION}" ]]; then
+    log "已是 ${target}。"
+    confirm "仍然重新安装 ${target}?" n || return 0
+  fi
+  TP_VERSION="${target}"
+  fetch_release
+
+  health="http://127.0.0.1:${S_ADMIN_PORT}/healthz"
+  ready="http://127.0.0.1:${S_ADMIN_PORT}/readyz"
+  if curl --fail --silent --output /dev/null "${ready}"; then was_ready=1; fi
+
+  log "用现有配置校验新版本 ..."
+  "${PKG_DIR}/tproxy-server" -config "${CONFIG_FILE}" -profiles-file "${PROFILES_FILE}" -check \
+    || die "新版本无法通过现有配置校验，未做任何更改。"
+
+  install -o root -g root -m 0755 "${BIN}" "${BIN}.previous"
+  install -o root -g root -m 0755 "${PKG_DIR}/tproxy-server" "${BIN}.next"
+  mv -f "${BIN}.next" "${BIN}"
+
+  log "重启 tproxy-server ..."
+  if ! systemctl restart tproxy-server.service || ! wait_for "${health}" ||
+     { [[ -n "${was_ready}" ]] && ! wait_for "${ready}"; }; then
+    err "新版本未通过健康检查，回滚到 ${S_VERSION} ..."
+    install -o root -g root -m 0755 "${BIN}.previous" "${BIN}.next"
+    mv -f "${BIN}.next" "${BIN}"
+    systemctl restart tproxy-server.service || true
+    if wait_for "${health}"; then
+      warn "已回滚，旧版本运行正常。"
+    else
+      err "回滚后仍不健康：journalctl -u tproxy-server -n 100 --no-pager"
+    fi
+    exit 1
+  fi
+  save_state_from_loaded "VERSION_V=${PKG_VERSION}"
+  log "已更新到 ${PKG_VERSION}（旧二进制保留为 ${BIN}.previous）。现有载体会话已失效，客户端会自动重连。"
 }
 
 do_change_mode() {
   need_root
   require_installed
-  local secret current new
+  local secret current new backend
   secret="$(profile_secret)" || die "无法从 ${PROFILES_FILE} 读取密钥。"
   valid_secret "${secret}" || die "${PROFILES_FILE} 中的密钥格式无法识别（手动维护过多个 profile？请直接编辑该文件）。"
   if (( $(grep -o '"secret"' "${PROFILES_FILE}" | wc -l) > 1 )); then
     die "${PROFILES_FILE} 中有多个 profile，请手动编辑 carrier_mode。"
   fi
+  backend="$(sed -n 's/.*"backend"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${PROFILES_FILE}" | head -n1)"
+  backend="${backend:-${S_BACKEND}}"
   current="$(profile_mode)"
   log "当前传输模式: ${current}"
   select_mode new "${current}"
@@ -832,18 +932,19 @@ do_change_mode() {
     log "模式未变化。"; return 0
   fi
   cp -a "${PROFILES_FILE}" "${PROFILES_FILE}.bak"
-  write_profiles "${secret}" "${new}"
-  if ! /usr/local/bin/tproxy-server -config "${CONFIG_FILE}" -profiles-file "${PROFILES_FILE}" -check; then
+  write_profiles "${secret}" "${new}" "${backend}"
+  if ! "${BIN}" -config "${CONFIG_FILE}" -profiles-file "${PROFILES_FILE}" -check; then
     mv -f "${PROFILES_FILE}.bak" "${PROFILES_FILE}"
     die "校验失败，已恢复原配置。"
   fi
   rm -f "${PROFILES_FILE}.bak"
-  HOSTNAME_V="${S_HOSTNAME}" BASE_PATH_V="${S_BASE_PATH}" MODE_V="${new}" \
-    LISTEN_HOST_V="${S_LISTEN_HOST}" LISTEN_PORT_V="${S_LISTEN_PORT}" TRUSTED_PROXIES_V="${S_TRUSTED_PROXIES}" \
-    ADMIN_PORT_V="${S_ADMIN_PORT}" SITE_UPSTREAM_V="${S_SITE_UPSTREAM}" save_state
+  save_state_from_loaded "MODE_V=${new}"
   systemctl restart tproxy-server.service
-  wait_ready "${S_ADMIN_PORT}" && log "已切换为 ${new} 并重启 relay（客户端会用同一域名和密钥自动重连）。" \
-    || warn "relay 未就绪，查看: journalctl -u tproxy-server -n 50 --no-pager"
+  if wait_for "http://127.0.0.1:${S_ADMIN_PORT}/readyz"; then
+    log "已切换为 ${new} 并重启 relay（客户端会用同一域名和密钥自动重连）。"
+  else
+    warn "relay 未就绪，查看: journalctl -u tproxy-server -n 50 --no-pager"
+  fi
   mode_hint "${new}"
 }
 
@@ -854,8 +955,18 @@ mode_hint() {
   esac
 }
 
+listen_hint() {
+  local host="$1" port="$2" trusted="$3"
+  is_loopback_ip "${host}" && return 0
+  warn "relay 在 $(join_hostport "${host}" "${port}") 上以明文 HTTP 对外监听；Telegram 客户端只走 HTTPS:443，"
+  warn "所以仍需前置终止 TLS。请在主机/云防火墙上只对前置开放 ${port}/tcp，不要对公网直接开放。"
+  if [[ -z "${trusted}" ]]; then
+    warn "未配置可信前置：异机前置转发来的请求会以前置自身 IP 计入限流（max_*_per_ip 默认关闭，影响不大）。"
+  fi
+}
+
 # Client-facing secret: plain hex at the root; under a base path it is unpadded
-# base64url of 0x70 || raw secret (see upstream README section 6).
+# base64url of 0x70 || raw secret (see README section 6).
 web_proxy_secret() {
   local secret="$1" base_path="$2"
   if [[ -z "${base_path}" ]]; then
@@ -868,31 +979,36 @@ web_proxy_secret() {
 show_info() {
   need_root
   require_installed
-  local secret mode address link_secret target
+  local secret mode address link_secret target svc st units
   secret="$(profile_secret)"
-  target="$(relay_local_target "${S_LISTEN_HOST}" "${S_LISTEN_PORT}")"
   mode="$(profile_mode)"
+  target="$(relay_local_target "${S_LISTEN_HOST}" "${S_LISTEN_PORT}")"
   address="${S_HOSTNAME}"
   [[ -z "${S_BASE_PATH}" ]] || address="${S_HOSTNAME}/${S_BASE_PATH}"
   link_secret="$(web_proxy_secret "${secret}" "${S_BASE_PATH}")"
   [[ -f "${NGINX_EXAMPLE}" ]] || write_nginx_example
 
-  local svc st
+  units="tproxy-firewall tproxy-server"
+  if [[ "${S_BACKEND_KIND}" == "official" ]]; then
+    units="tproxy-firewall mtproxy tproxy-server refresh-mtproxy-config.timer"
+  fi
   echo >&2
   echo "==================== 服务状态 ====================" >&2
-  for svc in tproxy-firewall mtproxy tproxy-server refresh-mtproxy-config.timer; do
+  printf '  %-30s %s\n' "version" "${S_VERSION}" >&2
+  for svc in ${units}; do
     st="$(systemctl is-active "${svc}" 2>/dev/null || true)"
     printf '  %-30s %s\n' "${svc}" "${st}" >&2
   done
   if curl --fail --silent --output /dev/null "http://127.0.0.1:${S_ADMIN_PORT}/readyz"; then
     echo "  readyz                         ok" >&2
   else
-    echo "  readyz                         未就绪（MTProxy 或 relay 异常）" >&2
+    echo "  readyz                         未就绪（MTProxy 后端或 relay 异常）" >&2
   fi
   cat <<EOF
 
 ==================== 连接信息 ====================
   传输模式        : ${mode}
+  MTProxy 后端    : ${S_BACKEND}（${S_BACKEND_KIND}）
   MTProxy 内部密钥: ${secret}
   Proxy server    : ${address}
   Proxy secret    : ${link_secret}
@@ -908,50 +1024,54 @@ show_info() {
         WebSocket 模式需透传 Upgrade；https-lanes 需对客户端开 HTTP/2；不记访问日志。
 
 ==================== 自检命令 ====================
-  systemctl --no-pager status mtproxy tproxy-server
+  systemctl --no-pager status ${units}
   curl --fail http://127.0.0.1:${S_ADMIN_PORT}/readyz
   curl --fail -H 'Host: ${S_HOSTNAME}' http://${target}/
   curl --fail https://${S_HOSTNAME}/         # 前置配置好之后
-  journalctl -u mtproxy --since -5min | grep -c 'Disconnected from RPC Middle-End'   # 应为 0
 EOF
+  if [[ "${S_BACKEND_KIND}" == "official" ]]; then
+    echo "  journalctl -u mtproxy --since -5min | grep -c 'Disconnected from RPC Middle-End'   # 应为 0"
+  fi
   mode_hint "${mode}"
   listen_hint "${S_LISTEN_HOST}" "${S_LISTEN_PORT}" "${S_TRUSTED_PROXIES}"
 }
 
-listen_hint() {
-  local host="$1" port="$2" trusted="$3"
-  is_loopback_ip "${host}" && return 0
-  warn "relay 在 $(join_hostport "${host}" "${port}") 上以明文 HTTP 对外监听；Telegram 客户端只走 HTTPS:443，"
-  warn "所以仍需前置终止 TLS。请在主机/云防火墙上只对前置开放 ${port}/tcp，不要对公网直接开放。"
-  if [[ -z "${trusted}" ]]; then
-    warn "未配置可信前置：异机前置转发来的请求会以前置自身 IP 计入限流（max_*_per_ip 默认关闭，影响不大）。"
-  fi
-}
-
 do_uninstall() {
   need_root
-  local answer=""
-  warn "将删除: tproxy-server / mtproxy / 防火墙表 / 刷新定时器 的服务与程序，${ETC_DIR}（含 token.key），/etc/mtproxy，/opt/MTProxy。"
+  local answer="" official=1
+  if load_state && [[ "${S_BACKEND_KIND}" == "external" ]]; then official=0; fi
+  if (( official )); then
+    warn "将删除: tproxy-server / 官方 MTProxy / 防火墙表 / 刷新定时器 的服务与程序，${ETC_DIR}（含 token.key），/etc/mtproxy，/opt/MTProxy。"
+  else
+    warn "将删除: tproxy-server / 防火墙表 的服务与程序，${ETC_DIR}（含 token.key）。你自己的 MTProxy 后端不受影响。"
+  fi
   can_prompt_on_tty || die "卸载需要交互确认。"
   ask answer "输入 UNINSTALL 确认" ""
   [[ "${answer}" == "UNINSTALL" ]] || die "已取消。"
 
-  local u
-  for u in refresh-mtproxy-config.timer refresh-mtproxy-config.service tproxy-server.service mtproxy.service tproxy-firewall.service; do
+  local u units="tproxy-server.service tproxy-firewall.service"
+  if (( official )); then
+    units="refresh-mtproxy-config.timer refresh-mtproxy-config.service tproxy-server.service mtproxy.service tproxy-firewall.service"
+  fi
+  for u in ${units}; do
     systemctl disable --now "${u}" >/dev/null 2>&1 || true
     rm -f "${SYSTEMD_DIR}/${u}"
   done
   rm -rf "${SYSTEMD_DIR}/tproxy-server.service.d"
   systemctl daemon-reload
   nft delete table inet tproxy_backend >/dev/null 2>&1 || true
-  rm -f /usr/local/bin/tproxy-server /usr/local/bin/tproxy-server.previous /usr/local/sbin/refresh-mtproxy-config
-  rm -rf "${ETC_DIR}" /etc/mtproxy /opt/MTProxy
+  rm -f "${BIN}" "${BIN}.previous"
+  rm -rf "${ETC_DIR}"
+  if (( official )); then
+    rm -f /usr/local/sbin/refresh-mtproxy-config
+    rm -rf /etc/mtproxy /opt/MTProxy
+    userdel mtproxy >/dev/null 2>&1 || true
+  fi
   if [[ -d "${SITE_ROOT}" ]] && confirm "同时删除伪装站目录 ${SITE_ROOT}?" n; then
     rm -rf "${SITE_ROOT}"
   fi
   userdel tproxy >/dev/null 2>&1 || true
-  userdel mtproxy >/dev/null 2>&1 || true
-  log "卸载完成（Go 工具链 /opt/go* 与你的 TLS 前置未动）。"
+  log "卸载完成（你的 TLS 前置未动）。"
 }
 
 # ----------------------------------------------------------------------------
@@ -960,7 +1080,7 @@ do_uninstall() {
 print_menu() {
   cat >/dev/tty <<'EOF'
 
- tproxy-server 管理脚本（无 Caddy）
+ tproxy-server 管理脚本（预编译二进制 / 无 Caddy）
  ———————————————————————————————
   1) 安装 / 重装
   2) 更新 relay
@@ -977,7 +1097,7 @@ main() {
   case "${choice}" in -h|--help|help) usage; exit 0 ;; esac
 
   if [[ -z "${choice}" ]]; then
-    can_prompt_on_tty || { usage; die "没有可交互的终端，请传入菜单编号，如: sudo bash tproxy-server.sh 4"; }
+    can_prompt_on_tty || { usage; die "没有可交互的终端，请传入菜单编号，如: bash tproxy-server.sh 4"; }
     print_menu
     ask choice "请输入 [0-5]" ""
   fi

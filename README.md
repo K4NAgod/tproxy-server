@@ -9,15 +9,18 @@
 >   （也不会透传给 `public_upstream` 站点）。
 > - relay 本身仍是明文 HTTP，客户端固定走 HTTPS:443，所以依旧需要一个前置终止 TLS，
 >   可以在本机，也可以在另一台机器上（把它的地址写进 `trusted_proxies`）。
-> - 仓库根目录的 `tproxy-server.sh` 是不依赖 Caddy 的交互式安装 / 管理脚本：
->   可选传输模式、监听地址、可信前置；非回环监听或 1024 以下端口时会写入
->   `tproxy-server.service.d/listen.conf`，放开 systemd 的 `IPAddressAllow` /
->   `CAP_NET_BIND_SERVICE`。在仓库目录内运行时直接构建本地源码：
+> - 仓库根目录的 `tproxy-server.sh` 是不依赖 Caddy 的交互式安装 / 管理脚本，安装
+>   Releases 中预编译的 linux-amd64 / linux-arm64 二进制（sha256 校验），无需 Go：
 >
 >   ```bash
->   git clone https://github.com/K4NAgod/tproxy-server && cd tproxy-server
->   sudo bash tproxy-server.sh
+>   bash <(curl -fsSL https://github.com/K4NAgod/tproxy-server/releases/latest/download/tproxy-server.sh)
 >   ```
+>
+>   可选传输模式、监听地址、可信前置与 MTProxy 后端；非回环监听或 1024 以下端口时会
+>   写入 `tproxy-server.service.d/listen.conf`，放开 systemd 的 `IPAddressAllow` /
+>   `CAP_NET_BIND_SERVICE`。官方 MTProxy 只能在 x86_64 上编译，arm64 上请使用本机
+>   已有的 MTProxy 后端。
+> - 推送 `v*` tag 时 `.github/workflows/release.yml` 会测试、交叉编译并发布 Release。
 >
 > 下文为上游原始文档，其中 Caddy 相关部分不适用于该脚本。
 
