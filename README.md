@@ -18,8 +18,12 @@
 >
 >   可选传输模式、监听地址、可信前置与 MTProxy 后端；非回环监听或 1024 以下端口时会
 >   写入 `tproxy-server.service.d/listen.conf`，放开 systemd 的 `IPAddressAllow` /
->   `CAP_NET_BIND_SERVICE`。官方 MTProxy 只能在 x86_64 上编译，arm64 上请使用本机
->   已有的 MTProxy 后端。
+>   `CAP_NET_BIND_SERVICE`。
+>
+>   支持 Debian / Ubuntu（apt + systemd）、CentOS / RHEL / Rocky / Alma（dnf|yum +
+>   systemd）与 Alpine（apk + OpenRC，以 supervise-daemon 运行 relay）。官方 MTProxy
+>   需要 x86_64 + glibc 才能编译，因此 Alpine（musl）与 arm64 上请使用本机已有的
+>   MTProxy 后端（回环地址，密钥一致）。
 > - 推送 `v*` tag 时 `.github/workflows/release.yml` 会测试、交叉编译并发布 Release。
 >
 > 下文为上游原始文档，其中 Caddy 相关部分不适用于该脚本。
