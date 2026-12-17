@@ -3,6 +3,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: [master]
   workflow_dispatch:
     inputs:
       tag:
@@ -80,12 +81,18 @@ jobs:
           done
           ss -Hltn | grep -E ':(2398|8888)[[:space:]]' | tee "${work}/listen.txt"
           sudo kill "${pid}" || true
+          # Logs of public runs need a GitHub login; annotations do not.
+          note() {
+            local level="$1" title="$2" body
+            body="$(head -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            echo "::${level} title=${title}::${body}"
+          }
           if [ "${ready}" != 1 ]; then
-            tail -n 60 "${work}/mtproxy.log"
-            printf '%s\n' "${stats:-<no stats>}" | head -n 40
+            { echo "local=${local_ip} public=${public_ip} nat=${nat:-none}"; cat "${work}/listen.txt"; tail -n 40 "${work}/mtproxy.log"; } | note error "mtproxy log"
+            printf '%s\n' "${stats:-<no stats>}" | head -n 60 | note error "mtproxy stats"
             echo "MTProxy never reached a Telegram middle-end"; exit 1
           fi
-          printf '%s\n' "${stats}" | grep -E '^(total_ready_targets|version)'
+          printf '%s\n' "${stats}" | grep -E '^(total_ready_targets|version|config_filename)' | note notice "mtproxy ${{ matrix.arch }} ready"
           # --address must keep both listeners off the public interfaces.
           grep -q '127.0.0.1:2398' "${work}/listen.txt"
           if grep -v '127.0.0.1:' "${work}/listen.txt"; then echo "MTProxy listens beyond loopback"; exit 1; fi
@@ -101,6 +108,7 @@ jobs:
 
   release:
     needs: mtproxy
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
